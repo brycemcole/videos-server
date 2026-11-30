@@ -1,0 +1,4 @@
+FROM alpine:3.24
+COPY out/videos-edge /usr/local/bin/videos-edge
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/videos-edge"]

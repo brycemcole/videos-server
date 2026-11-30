@@ -1,0 +1,7 @@
+FROM alpine:3.24
+RUN apk add --no-cache libtorrent-rasterbar libstdc++ wireguard-tools-wg wireguard-go \
+      iproute2 nftables libnatpmp socat su-exec tini coreutils
+COPY out/torrentd /usr/local/bin/torrentd
+COPY scripts/vpn-entrypoint.sh /vpn-entrypoint.sh
+RUN chmod +x /usr/local/bin/torrentd /vpn-entrypoint.sh
+ENTRYPOINT ["/sbin/tini", "--", "/bin/sh", "/vpn-entrypoint.sh"]

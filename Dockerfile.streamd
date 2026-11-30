@@ -1,0 +1,23 @@
+FROM alpine:3.24
+RUN apk add --no-cache ffmpeg tini su-exec coreutils ca-certificates curl
+WORKDIR /app
+COPY out/streamd /usr/local/bin/streamd
+COPY config/ /app/config/
+# Older downloads are recorded under this path; it follows the external drive when that is plugged in.
+RUN mkdir -p /home/bryce && ln -s /srv/wd-passport/stremio-cache /home/bryce/stremio-cache
+RUN chmod +x /usr/local/bin/streamd
+RUN set -eu; \
+    smoke_dir=$(mktemp -d); \
+    HOST=127.0.0.1 PREFETCH=0 TAILNET_PORT=0 PUBLIC_PORT=0 \
+        STATE_DIR="$smoke_dir/state" CACHE_DIR="$smoke_dir/cache" LIVE_DIR="$smoke_dir/live" \
+        /usr/local/bin/streamd >"$smoke_dir/log" 2>&1 & \
+    pid=$!; \
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT; \
+    for attempt in 1 2 3 4 5; do \
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi; \
+        if curl --fail --silent --max-time 1 http://127.0.0.1:7477/healthz | grep -q '"ok":true'; then exit 0; fi; \
+        sleep 1; \
+    done; \
+    cat "$smoke_dir/log"; \
+    exit 1
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/streamd"]

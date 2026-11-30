@@ -1,0 +1,27 @@
+# Declarative streaming & release-vetting policy for streamd.
+
+[audio]
+# Preferred default audio for selected IMDb shows. Other verified tracks remain playable.
+required = { tt0131179 = "en", tt30217403 = "en" }
+
+[releases]
+# Regex patterns to reject per IMDb show ID (e.g. off-by-one numbering or broken HDR upscales)
+avoid = { tt1710308 = "WALT", tt0182576 = "(?i)upscale", tt0149460 = "(?i)\\.[0-9]{3,4}p\\.WEB-DL\\.x265\\)?\\.mkv(?:\\s|$)" }
+
+[subtitles]
+[[subtitles.rules]]
+show_id = "tt0182576"
+lang = "en"
+pattern = "(^|[\\s>])\u015b(?=$|[\\s<])"
+replace = "${1}\u266a"
+
+[cache]
+max_gb = 200
+min_free_gb = 50
+retention_days = 14
+search_ttl_catalog_hours = 12
+search_ttl_recent_minutes = 30
+vod_parallel = 2
+startup_buffer_mb = 8
+tv_always_hls = true
+single_copy = true
