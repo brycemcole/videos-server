@@ -1,861 +1,187 @@
 [
-  {
-    "id": "cartoon-network",
-    "name": "Cartoon Network",
-    "description": "Classic Cartoon Network, around the clock.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0115157",
-        "name": "Dexter's Laboratory"
-      },
-      {
-        "series": "tt0175058",
-        "name": "The Powerpuff Girls"
-      },
-      {
-        "series": "tt0220880",
-        "name": "Courage the Cowardly Dog"
-      },
-      {
-        "series": "tt0184111",
-        "name": "Ed, Edd n Eddy"
-      },
-      {
-        "series": "tt0118360",
-        "name": "Johnny Bravo"
-      },
-      {
-        "series": "tt0278238",
-        "name": "Samurai Jack"
-      },
-      {
-        "series": "tt0312109",
-        "name": "Codename: Kids Next Door"
-      },
-      {
-        "series": "tt0419326",
-        "name": "Foster's Home for Imaginary Friends"
-      },
-      {
-        "series": "tt0292800",
-        "name": "The Grim Adventures of Billy & Mandy"
-      },
-      {
-        "series": "tt1305826",
-        "name": "Adventure Time"
-      },
-      {
-        "series": "tt1710308",
-        "name": "Regular Show"
-      },
-      {
-        "series": "tt0419315",
-        "name": "Camp Lazlo!"
-      },
-      {
-        "series": "tt1140100",
-        "name": "Chowder"
-      },
-      {
-        "series": "tt1178180",
-        "name": "The Marvelous Misadventures of Flapjack"
-      },
-      {
-        "series": "tt0451461",
-        "name": "My Gym Partner's a Monkey"
-      },
-      {
-        "series": "tt0291672",
-        "name": "Time Squad"
-      },
-      {
-        "series": "tt0419322",
-        "name": "Evil Con Carne"
-      }
-    ]
-  },
-  {
-    "id": "nickelodeon",
-    "name": "Nickelodeon",
-    "description": "90s and 2000s Nick.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0206512",
-        "name": "SpongeBob SquarePants",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5
-        ]
-      },
-      {
-        "series": "tt0101188",
-        "name": "Rugrats"
-      },
-      {
-        "series": "tt0115200",
-        "name": "Hey Arnold!"
-      },
-      {
-        "series": "tt0235918",
-        "name": "The Fairly OddParents",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9
-        ]
-      },
-      {
-        "series": "tt0320808",
-        "name": "The Adventures of Jimmy Neutron: Boy Genius"
-      },
-      {
-        "series": "tt0366005",
-        "name": "Danny Phantom"
-      },
-      {
-        "series": "tt0244926",
-        "name": "Rocket Power"
-      },
-      {
-        "series": "tt0154061",
-        "name": "CatDog"
-      },
-      {
-        "series": "tt0235916",
-        "name": "ChalkZone"
-      },
-      {
-        "series": "tt0131664",
-        "name": "The Angry Beavers"
-      }
-    ]
-  },
-  {
-    "id": "adult-swim",
-    "name": "Adult Swim",
-    "description": "[adult swim] originals, anime, and late-night reruns. On nightly 5 PM–6 AM.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0297494",
-        "name": "Aqua Teen Hunger Force"
-      },
-      {
-        "series": "tt0108937",
-        "name": "Space Ghost Coast to Coast"
-      },
-      {
-        "series": "tt0294097",
-        "name": "Harvey Birdman, Attorney at Law"
-      },
-      {
-        "series": "tt0278877",
-        "name": "Sealab 2021"
-      },
-      {
-        "series": "tt0417373",
-        "name": "The Venture Bros."
-      },
-      {
-        "series": "tt0437745",
-        "name": "Robot Chicken"
-      },
-      {
-        "series": "tt0457146",
-        "name": "Squidbillies"
-      },
-      {
-        "series": "tt0839188",
-        "name": "Metalocalypse"
-      },
-      {
-        "series": "tt2861424",
-        "name": "Rick and Morty"
-      },
-      {
-        "series": "tt0197159",
-        "name": "Home Movies"
-      },
-      {
-        "series": "tt0476922",
-        "name": "Moral Orel"
-      },
-      {
-        "series": "tt0912343",
-        "name": "Tim and Eric Awesome Show, Great Job!"
-      },
-      {
-        "series": "tt0373732",
-        "name": "The Boondocks"
-      },
-      {
-        "series": "tt12074628",
-        "name": "Smiling Friends"
-      },
-      {
-        "series": "tt0213338",
-        "name": "Cowboy Bebop"
-      },
-      {
-        "series": "tt0279077",
-        "name": "FLCL"
-      },
-      {
-        "series": "tt0149460",
-        "name": "Futurama"
-      },
-      {
-        "series": "tt0118375",
-        "name": "King of the Hill"
-      },
-      {
-        "series": "tt0182576",
-        "name": "Family Guy"
-      },
-      {
-        "series": "tt0397306",
-        "name": "American Dad!",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9
-        ]
-      },
-      {
-        "series": "tt1031283",
-        "name": "Superjail!"
-      },
-      {
-        "series": "tt0219446",
-        "name": "The Oblongs"
-      },
-      {
-        "series": "tt0197148",
-        "name": "Mission Hill"
-      },
-      {
-        "series": "tt0297512",
-        "name": "The Brak Show"
-      }
-    ],
-    "hours": {
-      "from": 17,
-      "to": 6
-    }
-  },
-  {
-    "id": "christmas",
-    "name": "Christmas Specials",
-    "description": "Holiday movies, TV specials, and Christmas episodes.",
-    "order": "shuffle",
-    "window": {
-      "from": "11-01",
-      "to": "01-06"
-    },
-    "items": [
-      {
-        "movie": "tt0059026",
-        "name": "A Charlie Brown Christmas"
-      },
-      {
-        "movie": "tt0058536",
-        "name": "Rudolph the Red-Nosed Reindeer"
-      },
-      {
-        "movie": "tt0064349",
-        "name": "Frosty the Snowman"
-      },
-      {
-        "movie": "tt0060345",
-        "name": "How the Grinch Stole Christmas!"
-      },
-      {
-        "movie": "tt0072424",
-        "name": "The Year Without a Santa Claus"
-      },
-      {
-        "movie": "tt0297884",
-        "name": "Friday After Next"
-      },
-      {
-        "movie": "tt0307987",
-        "name": "Bad Santa"
-      },
-      {
-        "movie": "tt3530002",
-        "name": "The Night Before"
-      },
-      {
-        "movie": "tt0338348",
-        "name": "The Polar Express"
-      },
-      {
-        "movie": "tt3850590",
-        "name": "Krampus"
-      },
-      {
-        "movie": "tt0087363",
-        "name": "Gremlins"
-      },
-      {
-        "movie": "tt0095016",
-        "name": "Die Hard"
-      },
-      {
-        "movie": "tt0096061",
-        "name": "Scrooged"
-      },
-      {
-        "movie": "tt0086465",
-        "name": "Trading Places"
-      },
-      {
-        "movie": "tt1711525",
-        "name": "Office Christmas Party"
-      },
-      {
-        "movie": "tt0373469",
-        "name": "Kiss Kiss Bang Bang"
-      },
-      {
-        "movie": "tt1430607",
-        "name": "Arthur Christmas"
-      },
-      {
-        "movie": "tt4729430",
-        "name": "Klaus"
-      },
-      {
-        "episode": "tt0386676:2:10",
-        "name": "The Office · Christmas Party"
-      },
-      {
-        "episode": "tt0386676:3:10",
-        "name": "The Office · A Benihana Christmas"
-      },
-      {
-        "episode": "tt0386676:6:13",
-        "name": "The Office · Secret Santa"
-      },
-      {
-        "episode": "tt0386676:9:9",
-        "name": "The Office · Dwight Christmas"
-      },
-      {
-        "episode": "tt0108778:7:10",
-        "name": "Friends · The One With The Holiday Armadillo"
-      },
-      {
-        "episode": "tt0108778:9:10",
-        "name": "Friends · The One With Christmas In Tulsa"
-      },
-      {
-        "episode": "tt0115157:2:105",
-        "name": "Dexter's Laboratory · Dexter Vs. Santa's Claws"
-      },
-      {
-        "episode": "tt0118360:3:52",
-        "name": "Johnny Bravo · A Johnny Bravo Christmas"
-      },
-      {
-        "episode": "tt0419326:3:10",
-        "name": "Foster's · A Lost Claus"
-      },
-      {
-        "episode": "tt0292800:5:11",
-        "name": "Billy & Mandy Save Christmas"
-      },
-      {
-        "episode": "tt1710308:4:9",
-        "name": "Regular Show · The Christmas Special"
-      },
-      {
-        "episode": "tt1710308:6:10",
-        "name": "Regular Show · Merry Christmas Mordecai"
-      },
-      {
-        "episode": "tt0206512:13:17",
-        "name": "SpongeBob · SpongeBob's Road to Christmas"
-      },
-      {
-        "episode": "tt0115200:1:11",
-        "name": "Hey Arnold! · Arnold's Christmas"
-      },
-      {
-        "episode": "tt0101188:2:27",
-        "name": "Rugrats · The Santa Experience"
-      },
-      {
-        "movie": "tt0271263",
-        "name": "Eight Crazy Nights"
-      },
-      {
-        "movie": "tt1268799",
-        "name": "A Very Harold & Kumar Christmas"
-      },
-      {
-        "episode": "tt0419322:1:14",
-        "name": "Evil Con Carne · Christmas Con Carne"
-      },
-      {
-        "episode": "tt0366005:2:10",
-        "name": "Danny Phantom · The Fright Before Christmas!"
-      },
-      {
-        "episode": "tt0154061:2:45",
-        "name": "CatDog · A Very CatDog Christmas"
-      },
-      {
-        "episode": "tt0397306:3:9",
-        "name": "American Dad! · The Best Christmas Story Never Told"
-      },
-      {
-        "episode": "tt0397306:4:8",
-        "name": "American Dad! · The Most Adequate Christmas Ever"
-      },
-      {
-        "episode": "tt0081933:2:47",
-        "name": "The Smurfs · The Smurfs' Christmas Special"
-      },
-      {
-        "episode": "tt0081933:3:42",
-        "name": "The Smurfs · Baby's First Christmas"
-      },
-      {
-        "episode": "tt0106080:1:8",
-        "name": "The Nanny · The Christmas Show"
-      },
-      {
-        "episode": "tt0106080:6:10",
-        "name": "The Nanny · The Hanukkah Story"
-      },
-      {
-        "episode": "tt0096579:2:13",
-        "name": "Family Matters · Have Yourself a Very Winslow Christmas"
-      },
-      {
-        "episode": "tt0096579:5:11",
-        "name": "Family Matters · Christmas is Where the Heart Is"
-      },
-      {
-        "episode": "tt0115167:2:12",
-        "name": "Everybody Loves Raymond · All I Want for Christmas"
-      },
-      {
-        "episode": "tt0115167:4:11",
-        "name": "Everybody Loves Raymond · The Christmas Picture"
-      },
-      {
-        "episode": "tt0094540:4:12",
-        "name": "Roseanne · Santa Claus"
-      },
-      {
-        "episode": "tt0094540:6:12",
-        "name": "Roseanne · White Trash Christmas"
-      },
-      {
-        "episode": "tt0165581:6:11",
-        "name": "The King of Queens · Santa Claustrophobia"
-      },
-      {
-        "episode": "tt0888280:3:4",
-        "name": "The Naked Brothers Band · Christmas Special"
-      },
-      {
-        "episode": "tt1131746:2:8",
-        "name": "Big Time Rush · Big Time Christmas"
-      },
-      {
-        "episode": "tt0115231:1:11",
-        "name": "Kenan & Kel · Merry Christmas, Kenan"
-      }
-    ]
-  },
-  {
-    "id": "toonami",
-    "name": "Toonami",
-    "description": "Dragon Ball, Naruto, and classic after-school anime.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0214341",
-        "name": "Dragon Ball Z"
-      },
-      {
-        "series": "tt0409591",
-        "name": "Naruto"
-      },
-      {
-        "series": "tt0185133",
-        "name": "Yu Yu Hakusho"
-      },
-      {
-        "series": "tt0290223",
-        "name": "Inuyasha"
-      },
-      {
-        "series": "tt0159193",
-        "name": "Gundam Wing"
-      },
-      {
-        "series": "tt0280249",
-        "name": "Dragon Ball"
-      },
-      {
-        "series": "tt0139774",
-        "name": "Dragon Ball GT"
-      },
-      {
-        "series": "tt0988824",
-        "name": "Naruto: Shippuden"
-      },
-      {
-        "series": "tt0434665",
-        "name": "Bleach"
-      },
-      {
-        "series": "tt0388629",
-        "name": "One Piece",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10,
-          11,
-          12,
-          13,
-          14,
-          15,
-          16
-        ]
-      },
-      {
-        "series": "tt0182629",
-        "name": "Rurouni Kenshin"
-      },
-      {
-        "series": "tt0251439",
-        "name": "Trigun"
-      }
-    ]
-  },
-  {
-    "id": "comedy-central",
-    "name": "Comedy Central",
-    "description": "South Park, sketch comedy, and 2000s late-night favorites.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0121955",
-        "name": "South Park",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10,
-          11,
-          12,
-          13,
-          14,
-          15,
-          16,
-          17
-        ]
-      },
-      {
-        "series": "tt0353049",
-        "name": "Chappelle's Show"
-      },
-      {
-        "series": "tt1981558",
-        "name": "Key & Peele"
-      },
-      {
-        "series": "tt0370194",
-        "name": "Reno 911!",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6
-        ]
-      },
-      {
-        "series": "tt1610527",
-        "name": "Workaholics"
-      },
-      {
-        "series": "tt1430587",
-        "name": "Tosh.0",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6
-        ]
-      },
-      {
-        "series": "tt0386180",
-        "name": "Drawn Together"
-      },
-      {
-        "series": "tt0821375",
-        "name": "The Sarah Silverman Program."
-      },
-      {
-        "series": "tt0318959",
-        "name": "Crank Yankers",
-        "seasons": [
-          1,
-          2,
-          3,
-          4
-        ]
-      },
-      {
-        "series": "tt1118038",
-        "name": "Important Things with Demetri Martin"
-      },
-      {
-        "movie": "tt0251654",
-        "name": "Dave Chappelle: Killin' Them Softly"
-      },
-      {
-        "movie": "tt0865482",
-        "name": "Katt Williams: The Pimp Chronicles Pt. 1"
-      },
-      {
-        "movie": "tt0206636",
-        "name": "Chris Rock: Bigger & Blacker"
-      }
-    ]
-  },
-  {
-    "id": "boomerang",
-    "name": "Boomerang",
-    "description": "Classic Scooby-Doo, Bugs Bunny, and Hanna-Barbera cartoons.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0063950",
-        "name": "Scooby-Doo, Where Are You!"
-      },
-      {
-        "series": "tt0306274",
-        "name": "What's New, Scooby-Doo?"
-      },
-      {
-        "series": "tt1726839",
-        "name": "The Looney Tunes Show"
-      },
-      {
-        "series": "tt0053502",
-        "name": "The Flintstones"
-      },
-      {
-        "series": "tt0055683",
-        "name": "The Jetsons"
-      },
-      {
-        "series": "tt0255768",
-        "name": "The Yogi Bear Show"
-      },
-      {
-        "series": "tt0122365",
-        "name": "Wacky Races"
-      },
-      {
-        "series": "tt0780438",
-        "name": "Tom and Jerry Tales"
-      },
-      {
-        "series": "tt0074053",
-        "name": "The Scooby-Doo Show"
-      },
-      {
-        "series": "tt0094531",
-        "name": "A Pup Named Scooby-Doo"
-      },
-      {
-        "series": "tt0081933",
-        "name": "The Smurfs"
-      },
-      {
-        "series": "tt0063939",
-        "name": "The Pink Panther Show"
-      }
-    ]
-  },
-  {
-    "id": "nick-at-nite",
-    "name": "Nick at Nite",
-    "description": "Fresh Prince, George Lopez, and familiar late-night sitcoms.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0098800",
-        "name": "The Fresh Prince of Bel-Air"
-      },
-      {
-        "series": "tt0310460",
-        "name": "George Lopez"
-      },
-      {
-        "series": "tt0460637",
-        "name": "Everybody Hates Chris"
-      },
-      {
-        "series": "tt0112220",
-        "name": "The Wayans Bros."
-      },
-      {
-        "series": "tt0103488",
-        "name": "Martin"
-      },
-      {
-        "series": "tt0101120",
-        "name": "Home Improvement"
-      },
-      {
-        "series": "tt0092359",
-        "name": "Full House"
-      },
-      {
-        "series": "tt0212671",
-        "name": "Malcolm in the Middle"
-      },
-      {
-        "series": "tt0106080",
-        "name": "The Nanny"
-      },
-      {
-        "series": "tt0096579",
-        "name": "Family Matters"
-      },
-      {
-        "series": "tt0115167",
-        "name": "Everybody Loves Raymond"
-      },
-      {
-        "series": "tt0094540",
-        "name": "Roseanne",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9
-        ]
-      },
-      {
-        "series": "tt0165581",
-        "name": "The King of Queens"
-      }
-    ]
-  },
-  {
-    "id": "teennick",
-    "name": "TeenNick",
-    "description": "Drake & Josh, Ned's, iCarly, and classic live-action Nick.",
-    "order": "rotate",
-    "items": [
-      {
-        "series": "tt0363328",
-        "name": "Drake & Josh"
-      },
-      {
-        "series": "tt0405576",
-        "name": "Ned's Declassified School Survival Guide"
-      },
-      {
-        "series": "tt0415463",
-        "name": "Zoey 101"
-      },
-      {
-        "series": "tt0972534",
-        "name": "iCarly"
-      },
-      {
-        "series": "tt1604099",
-        "name": "Victorious"
-      },
-      {
-        "series": "tt0111875",
-        "name": "All That",
-        "seasons": [
-          1,
-          2,
-          3,
-          4,
-          5,
-          6,
-          7,
-          8,
-          9,
-          10
-        ]
-      },
-      {
-        "series": "tt0217910",
-        "name": "The Amanda Show"
-      },
-      {
-        "series": "tt0115231",
-        "name": "Kenan & Kel"
-      },
-      {
-        "series": "tt0416435",
-        "name": "Unfabulous"
-      },
-      {
-        "series": "tt0888280",
-        "name": "The Naked Brothers Band"
-      },
-      {
-        "series": "tt1131746",
-        "name": "Big Time Rush"
-      },
-      {
-        "series": "tt1131751",
-        "name": "True Jackson, VP"
-      }
-    ]
-  }
+  {"id": "cartoon-network", "name": "Cartoon Network", "description": "Classic Cartoon Network, around the clock.", "order": "rotate", "items": [
+    {"series": "tt0115157", "name": "Dexter's Laboratory"},
+    {"series": "tt0175058", "name": "The Powerpuff Girls"},
+    {"series": "tt0220880", "name": "Courage the Cowardly Dog"},
+    {"series": "tt0184111", "name": "Ed, Edd n Eddy"},
+    {"series": "tt0118360", "name": "Johnny Bravo"},
+    {"series": "tt0278238", "name": "Samurai Jack"},
+    {"series": "tt0312109", "name": "Codename: Kids Next Door"},
+    {"series": "tt0419326", "name": "Foster's Home for Imaginary Friends"},
+    {"series": "tt0292800", "name": "The Grim Adventures of Billy & Mandy"},
+    {"series": "tt1305826", "name": "Adventure Time"},
+    {"series": "tt1710308", "name": "Regular Show"},
+    {"series": "tt0419315", "name": "Camp Lazlo!"},
+    {"series": "tt1140100", "name": "Chowder"},
+    {"series": "tt1178180", "name": "The Marvelous Misadventures of Flapjack"},
+    {"series": "tt0451461", "name": "My Gym Partner's a Monkey"},
+    {"series": "tt0291672", "name": "Time Squad"},
+    {"series": "tt0419322", "name": "Evil Con Carne"}
+  ]},
+  {"id": "nickelodeon", "name": "Nickelodeon", "description": "90s and 2000s Nick.", "order": "rotate", "items": [
+    {"series": "tt0206512", "name": "SpongeBob SquarePants", "seasons": [1, 2, 3, 4, 5]},
+    {"series": "tt0101188", "name": "Rugrats"},
+    {"series": "tt0115200", "name": "Hey Arnold!"},
+    {"series": "tt0235918", "name": "The Fairly OddParents", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+    {"series": "tt0320808", "name": "The Adventures of Jimmy Neutron: Boy Genius"},
+    {"series": "tt0366005", "name": "Danny Phantom"},
+    {"series": "tt0244926", "name": "Rocket Power"},
+    {"series": "tt0154061", "name": "CatDog"},
+    {"series": "tt0235916", "name": "ChalkZone"},
+    {"series": "tt0131664", "name": "The Angry Beavers"}
+  ]},
+  {"id": "adult-swim", "name": "Adult Swim", "description": "[adult swim] originals, anime, and late-night reruns. On nightly 5 PM–6 AM.", "order": "rotate", "hours": {"from": 17, "to": 6}, "items": [
+    {"series": "tt0297494", "name": "Aqua Teen Hunger Force"},
+    {"series": "tt0108937", "name": "Space Ghost Coast to Coast"},
+    {"series": "tt0294097", "name": "Harvey Birdman, Attorney at Law"},
+    {"series": "tt0278877", "name": "Sealab 2021"},
+    {"series": "tt0417373", "name": "The Venture Bros."},
+    {"series": "tt0437745", "name": "Robot Chicken"},
+    {"series": "tt0457146", "name": "Squidbillies"},
+    {"series": "tt0839188", "name": "Metalocalypse"},
+    {"series": "tt2861424", "name": "Rick and Morty"},
+    {"series": "tt0197159", "name": "Home Movies"},
+    {"series": "tt0476922", "name": "Moral Orel"},
+    {"series": "tt0912343", "name": "Tim and Eric Awesome Show, Great Job!"},
+    {"series": "tt0373732", "name": "The Boondocks"},
+    {"series": "tt12074628", "name": "Smiling Friends"},
+    {"series": "tt0213338", "name": "Cowboy Bebop"},
+    {"series": "tt0279077", "name": "FLCL"},
+    {"series": "tt0149460", "name": "Futurama"},
+    {"series": "tt0118375", "name": "King of the Hill"},
+    {"series": "tt0182576", "name": "Family Guy"},
+    {"series": "tt0397306", "name": "American Dad!", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+    {"series": "tt1031283", "name": "Superjail!"},
+    {"series": "tt0219446", "name": "The Oblongs"},
+    {"series": "tt0197148", "name": "Mission Hill"},
+    {"series": "tt0297512", "name": "The Brak Show"}
+  ]},
+  {"id": "christmas", "name": "Christmas Specials", "description": "Holiday movies, TV specials, and Christmas episodes.", "order": "shuffle", "window": {"from": "11-01", "to": "01-06"}, "items": [
+    {"movie": "tt0059026", "name": "A Charlie Brown Christmas"},
+    {"movie": "tt0058536", "name": "Rudolph the Red-Nosed Reindeer"},
+    {"movie": "tt0064349", "name": "Frosty the Snowman"},
+    {"movie": "tt0060345", "name": "How the Grinch Stole Christmas!"},
+    {"movie": "tt0072424", "name": "The Year Without a Santa Claus"},
+    {"movie": "tt0297884", "name": "Friday After Next"},
+    {"movie": "tt0307987", "name": "Bad Santa"},
+    {"movie": "tt3530002", "name": "The Night Before"},
+    {"movie": "tt0338348", "name": "The Polar Express"},
+    {"movie": "tt3850590", "name": "Krampus"},
+    {"movie": "tt0087363", "name": "Gremlins"},
+    {"movie": "tt0095016", "name": "Die Hard"},
+    {"movie": "tt0096061", "name": "Scrooged"},
+    {"movie": "tt0086465", "name": "Trading Places"},
+    {"movie": "tt1711525", "name": "Office Christmas Party"},
+    {"movie": "tt0373469", "name": "Kiss Kiss Bang Bang"},
+    {"movie": "tt1430607", "name": "Arthur Christmas"},
+    {"movie": "tt4729430", "name": "Klaus"},
+    {"episode": "tt0386676:2:10", "name": "The Office · Christmas Party"},
+    {"episode": "tt0386676:3:10", "name": "The Office · A Benihana Christmas"},
+    {"episode": "tt0386676:6:13", "name": "The Office · Secret Santa"},
+    {"episode": "tt0386676:9:9", "name": "The Office · Dwight Christmas"},
+    {"episode": "tt0108778:7:10", "name": "Friends · The One With The Holiday Armadillo"},
+    {"episode": "tt0108778:9:10", "name": "Friends · The One With Christmas In Tulsa"},
+    {"episode": "tt0115157:2:105", "name": "Dexter's Laboratory · Dexter Vs. Santa's Claws"},
+    {"episode": "tt0118360:3:52", "name": "Johnny Bravo · A Johnny Bravo Christmas"},
+    {"episode": "tt0419326:3:10", "name": "Foster's · A Lost Claus"},
+    {"episode": "tt0292800:5:11", "name": "Billy & Mandy Save Christmas"},
+    {"episode": "tt1710308:4:9", "name": "Regular Show · The Christmas Special"},
+    {"episode": "tt1710308:6:10", "name": "Regular Show · Merry Christmas Mordecai"},
+    {"episode": "tt0206512:13:17", "name": "SpongeBob · SpongeBob's Road to Christmas"},
+    {"episode": "tt0115200:1:11", "name": "Hey Arnold! · Arnold's Christmas"},
+    {"episode": "tt0101188:2:27", "name": "Rugrats · The Santa Experience"},
+    {"movie": "tt0271263", "name": "Eight Crazy Nights"},
+    {"movie": "tt1268799", "name": "A Very Harold & Kumar Christmas"},
+    {"episode": "tt0419322:1:14", "name": "Evil Con Carne · Christmas Con Carne"},
+    {"episode": "tt0366005:2:10", "name": "Danny Phantom · The Fright Before Christmas!"},
+    {"episode": "tt0154061:2:45", "name": "CatDog · A Very CatDog Christmas"},
+    {"episode": "tt0397306:3:9", "name": "American Dad! · The Best Christmas Story Never Told"},
+    {"episode": "tt0397306:4:8", "name": "American Dad! · The Most Adequate Christmas Ever"},
+    {"episode": "tt0081933:2:47", "name": "The Smurfs · The Smurfs' Christmas Special"},
+    {"episode": "tt0081933:3:42", "name": "The Smurfs · Baby's First Christmas"},
+    {"episode": "tt0106080:1:8", "name": "The Nanny · The Christmas Show"},
+    {"episode": "tt0106080:6:10", "name": "The Nanny · The Hanukkah Story"},
+    {"episode": "tt0096579:2:13", "name": "Family Matters · Have Yourself a Very Winslow Christmas"},
+    {"episode": "tt0096579:5:11", "name": "Family Matters · Christmas is Where the Heart Is"},
+    {"episode": "tt0115167:2:12", "name": "Everybody Loves Raymond · All I Want for Christmas"},
+    {"episode": "tt0115167:4:11", "name": "Everybody Loves Raymond · The Christmas Picture"},
+    {"episode": "tt0094540:4:12", "name": "Roseanne · Santa Claus"},
+    {"episode": "tt0094540:6:12", "name": "Roseanne · White Trash Christmas"},
+    {"episode": "tt0165581:6:11", "name": "The King of Queens · Santa Claustrophobia"},
+    {"episode": "tt0888280:3:4", "name": "The Naked Brothers Band · Christmas Special"},
+    {"episode": "tt1131746:2:8", "name": "Big Time Rush · Big Time Christmas"},
+    {"episode": "tt0115231:1:11", "name": "Kenan & Kel · Merry Christmas, Kenan"}
+  ]},
+  {"id": "toonami", "name": "Toonami", "description": "Dragon Ball, Naruto, and classic after-school anime.", "order": "rotate", "items": [
+    {"series": "tt0214341", "name": "Dragon Ball Z"},
+    {"series": "tt0409591", "name": "Naruto"},
+    {"series": "tt0185133", "name": "Yu Yu Hakusho"},
+    {"series": "tt0290223", "name": "Inuyasha"},
+    {"series": "tt0159193", "name": "Gundam Wing"},
+    {"series": "tt0280249", "name": "Dragon Ball"},
+    {"series": "tt0139774", "name": "Dragon Ball GT"},
+    {"series": "tt0988824", "name": "Naruto: Shippuden"},
+    {"series": "tt0434665", "name": "Bleach"},
+    {"series": "tt0388629", "name": "One Piece", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]},
+    {"series": "tt0182629", "name": "Rurouni Kenshin"},
+    {"series": "tt0251439", "name": "Trigun"}
+  ]},
+  {"id": "comedy-central", "name": "Comedy Central", "description": "South Park, sketch comedy, and 2000s late-night favorites.", "order": "rotate", "items": [
+    {"series": "tt0121955", "name": "South Park", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]},
+    {"series": "tt0353049", "name": "Chappelle's Show"},
+    {"series": "tt1981558", "name": "Key & Peele"},
+    {"series": "tt0370194", "name": "Reno 911!", "seasons": [1, 2, 3, 4, 5, 6]},
+    {"series": "tt1610527", "name": "Workaholics"},
+    {"series": "tt1430587", "name": "Tosh.0", "seasons": [1, 2, 3, 4, 5, 6]},
+    {"series": "tt0386180", "name": "Drawn Together"},
+    {"series": "tt0821375", "name": "The Sarah Silverman Program."},
+    {"series": "tt0318959", "name": "Crank Yankers", "seasons": [1, 2, 3, 4]},
+    {"series": "tt1118038", "name": "Important Things with Demetri Martin"},
+    {"movie": "tt0251654", "name": "Dave Chappelle: Killin' Them Softly"},
+    {"movie": "tt0865482", "name": "Katt Williams: The Pimp Chronicles Pt. 1"},
+    {"movie": "tt0206636", "name": "Chris Rock: Bigger & Blacker"}
+  ]},
+  {"id": "boomerang", "name": "Boomerang", "description": "Classic Scooby-Doo, Bugs Bunny, and Hanna-Barbera cartoons.", "order": "rotate", "items": [
+    {"series": "tt0063950", "name": "Scooby-Doo, Where Are You!"},
+    {"series": "tt0306274", "name": "What's New, Scooby-Doo?"},
+    {"series": "tt1726839", "name": "The Looney Tunes Show"},
+    {"series": "tt0053502", "name": "The Flintstones"},
+    {"series": "tt0055683", "name": "The Jetsons"},
+    {"series": "tt0255768", "name": "The Yogi Bear Show"},
+    {"series": "tt0122365", "name": "Wacky Races"},
+    {"series": "tt0780438", "name": "Tom and Jerry Tales"},
+    {"series": "tt0074053", "name": "The Scooby-Doo Show"},
+    {"series": "tt0094531", "name": "A Pup Named Scooby-Doo"},
+    {"series": "tt0081933", "name": "The Smurfs"},
+    {"series": "tt0063939", "name": "The Pink Panther Show"}
+  ]},
+  {"id": "nick-at-nite", "name": "Nick at Nite", "description": "Fresh Prince, George Lopez, and familiar late-night sitcoms.", "order": "rotate", "items": [
+    {"series": "tt0098800", "name": "The Fresh Prince of Bel-Air"},
+    {"series": "tt0310460", "name": "George Lopez"},
+    {"series": "tt0460637", "name": "Everybody Hates Chris"},
+    {"series": "tt0112220", "name": "The Wayans Bros."},
+    {"series": "tt0103488", "name": "Martin"},
+    {"series": "tt0101120", "name": "Home Improvement"},
+    {"series": "tt0092359", "name": "Full House"},
+    {"series": "tt0212671", "name": "Malcolm in the Middle"},
+    {"series": "tt0106080", "name": "The Nanny"},
+    {"series": "tt0096579", "name": "Family Matters"},
+    {"series": "tt0115167", "name": "Everybody Loves Raymond"},
+    {"series": "tt0094540", "name": "Roseanne", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+    {"series": "tt0165581", "name": "The King of Queens"}
+  ]},
+  {"id": "teennick", "name": "TeenNick", "description": "Drake & Josh, Ned's, iCarly, and classic live-action Nick.", "order": "rotate", "items": [
+    {"series": "tt0363328", "name": "Drake & Josh"},
+    {"series": "tt0405576", "name": "Ned's Declassified School Survival Guide"},
+    {"series": "tt0415463", "name": "Zoey 101"},
+    {"series": "tt0972534", "name": "iCarly"},
+    {"series": "tt1604099", "name": "Victorious"},
+    {"series": "tt0111875", "name": "All That", "seasons": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]},
+    {"series": "tt0217910", "name": "The Amanda Show"},
+    {"series": "tt0115231", "name": "Kenan & Kel"},
+    {"series": "tt0416435", "name": "Unfabulous"},
+    {"series": "tt0888280", "name": "The Naked Brothers Band"},
+    {"series": "tt1131746", "name": "Big Time Rush"},
+    {"series": "tt1131751", "name": "True Jackson, VP"}
+  ]}
 ]

@@ -8,24 +8,18 @@ pub struct SseEvent {
 }
 
 #[derive(Clone)]
-pub struct EventHub {
-    tx: broadcast::Sender<SseEvent>,
-}
+pub struct EventHub(broadcast::Sender<SseEvent>);
 
 impl EventHub {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
-        Self { tx }
+        Self(broadcast::channel(256).0)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SseEvent> {
-        self.tx.subscribe()
+        self.0.subscribe()
     }
 
     pub fn publish(&self, event: &str, payload: &Value) {
-        let _ = self.tx.send(SseEvent {
-            event: event.to_string(),
-            data: payload.to_string(),
-        });
+        let _ = self.0.send(SseEvent { event: event.to_string(), data: payload.to_string() });
     }
 }

@@ -25,10 +25,7 @@ use tracing::{info, warn};
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "streamd=info,warn".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "streamd=info,warn".into()))
         .with_target(false)
         .compact()
         .init();
@@ -39,10 +36,6 @@ async fn main() -> Result<()> {
 
     let media_state_dir = std::env::var_os("MEDIA_STATE_DIR").map(std::path::PathBuf::from);
     let db = db::Db::open(&config.state_dir, media_state_dir.as_deref())?;
-    if media_state_dir.is_none() {
-        db.migrate_legacy_if_needed(&config.cache_dir);
-    }
-
     let torrent = torrent_client::TorrentClient::new(config.torrentd_sock.clone());
     let cinemeta = cinemeta::CinemetaClient::new(config.cinemeta_url.clone(), db.clone());
     let providers = providers::ProviderAggregator::new(config.clone(), db.clone(), cinemeta.clone());
@@ -50,97 +43,55 @@ async fn main() -> Result<()> {
     let media = media::MediaPackager::new(config.clone());
     let events = events::EventHub::new();
     let relay = relay::Relay::new(config.release.clone());
-    let incidents = incidents::IncidentManager::new(
-        db.clone(),
-        config.incident_webhook_url.clone(),
-        config.alert_ntfy_url.clone(),
-    );
+    let incidents = incidents::IncidentManager::new(db.clone(), config.incident_webhook_url.clone(), config.alert_ntfy_url.clone());
 
-    let coord = coordinator::Coordinator::new(
-        config.clone(),
-        db,
-        torrent,
-        providers,
-        cinemeta,
-        channels,
-        media,
-        events,
-        incidents,
-    );
+    let coord = coordinator::Coordinator::new(config.clone(), db, torrent, providers, cinemeta, channels, media, events, incidents);
     coord.spawn_background_tasks();
     coord.spawn_prefetch_tasks();
 
     let playback_gate = deployment::PlaybackGate::new();
     let shutdown = CancellationToken::new();
     let mut handles = Vec::new();
+
     if std::env::var_os("DEPLOY_PENDING_FILE").is_some() {
         let socket = "/tmp/streamd-deploy.sock";
-        if let Err(error) = std::fs::remove_file(socket) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error.into());
-            }
+        if let Err(e) = std::fs::remove_file(socket) {
+            if e.kind() != std::io::ErrorKind::NotFound { return Err(e.into()); }
         }
-        let listener = tokio::net::UnixListener::bind(socket)?;
-        handles.push(serve(listener, playback_gate.control_router(), shutdown.clone()));
+        handles.push(serve(tokio::net::UnixListener::bind(socket)?, playback_gate.control_router(), shutdown.clone()));
     }
 
-    // 1. Primary LAN listener
-    {
-        let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
-        let listener = TcpListener::bind(addr).await?;
-        let ctx = http_api::ListenerContext {
-            coord: coord.clone(),
-            relay: relay.clone(),
-            base_url: config.lan_base(),
-            away: false,
-            playback_gate: playback_gate.clone(),
-            shutdown: shutdown.clone(),
+    let make_ctx = |base_url: String, away: bool| http_api::ListenerContext {
+        coord: coord.clone(), relay: relay.clone(), base_url, away,
+        playback_gate: playback_gate.clone(), shutdown: shutdown.clone(),
+    };
+
+    let bind_tcp = |label: &str, host: &str, port: u16, base_url: String, token: Option<String>| {
+        let log_base = if token.is_some() { config.public_url.clone() } else { base_url.clone() };
+        let ctx = make_ctx(base_url, token.is_some());
+        let app = match token {
+            Some(tok) => http_api::build_public_router(ctx, tok),
+            None => http_api::build_router(ctx),
         };
-        info!("LAN listener ready on http://{addr} (base {})", ctx.base_url);
-        let app = http_api::build_router(ctx);
-        handles.push(serve(listener, app, shutdown.clone()));
-    }
+        let addr_str = format!("{host}:{port}");
+        let label = label.to_string();
+        let shutdown = shutdown.clone();
+        async move {
+            let addr: SocketAddr = addr_str.parse()?;
+            let listener = TcpListener::bind(addr).await?;
+            info!("{label} listener ready on http://{addr} (base {log_base})");
+            Ok::<_, anyhow::Error>(serve(listener, app, shutdown))
+        }
+    };
 
-    // 2. Tailnet listener (rewrites generated links to Tailscale address)
+    handles.push(bind_tcp("LAN", &config.host, config.port, config.lan_base(), None).await?);
     if config.tailnet_port > 0 {
-        let addr: SocketAddr = format!("{}:{}", config.host, config.tailnet_port).parse()?;
-        let listener = TcpListener::bind(addr).await?;
-        let base_url = config
-            .tailnet_base
-            .clone()
-            .unwrap_or_else(|| config.lan_base());
-        let ctx = http_api::ListenerContext {
-            coord: coord.clone(),
-            relay: relay.clone(),
-            base_url: base_url.clone(),
-            away: false,
-            playback_gate: playback_gate.clone(),
-            shutdown: shutdown.clone(),
-        };
-        info!("Tailnet listener ready on http://{addr} (base {base_url})");
-        let app = http_api::build_router(ctx);
-        handles.push(serve(listener, app, shutdown.clone()));
+        let base = config.tailnet_base.clone().unwrap_or_else(|| config.lan_base());
+        handles.push(bind_tcp("Tailnet", &config.host, config.tailnet_port, base, None).await?);
     }
-
-    // 3. Public / Away listener (constant-time token gated)
     if config.valid_public_token() {
-        let addr: SocketAddr = format!("{}:{}", config.public_bind, config.public_port).parse()?;
-        let listener = TcpListener::bind(addr).await?;
-        let base_url = format!("{}/{}", config.public_url, config.public_token);
-        let ctx = http_api::ListenerContext {
-            coord: coord.clone(),
-            relay: relay.clone(),
-            base_url,
-            away: true,
-            playback_gate,
-            shutdown: shutdown.clone(),
-        };
-        info!(
-            "Away listener ready on http://{addr} (public {})",
-            config.public_url
-        );
-        let app = http_api::build_public_router(ctx, config.public_token.clone());
-        handles.push(serve(listener, app, shutdown.clone()));
+        let base = format!("{}/{}", config.public_url, config.public_token);
+        handles.push(bind_tcp("Away", &config.public_bind, config.public_port, base, Some(config.public_token.clone())).await?);
     } else if config.public_port > 0 {
         warn!("away listener disabled: PUBLIC_URL or PUBLIC_TOKEN (24+ chars) missing");
     }
@@ -149,47 +100,29 @@ async fn main() -> Result<()> {
     info!("shutdown signal received; draining");
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(8), async {
-        for handle in handles {
-            let _ = handle.await;
-        }
-    })
-    .await;
+        for h in handles { let _ = h.await; }
+    }).await;
     Ok(())
 }
 
-fn serve<L: axum::serve::Listener>(
-    listener: L,
-    app: axum::Router,
-    shutdown: CancellationToken,
-) -> tokio::task::JoinHandle<()>
-where
-    L::Addr: std::fmt::Debug,
-{
+fn serve<L: axum::serve::Listener>(listener: L, app: axum::Router, shutdown: CancellationToken) -> tokio::task::JoinHandle<()>
+where L::Addr: std::fmt::Debug {
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-        {
+        if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(shutdown.cancelled_owned()).await {
             warn!(%error, "HTTP listener stopped");
         }
     })
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
     #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            sig.recv().await;
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
         }
     };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }

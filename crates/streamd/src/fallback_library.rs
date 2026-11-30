@@ -11,51 +11,32 @@ enum Bencode {
 
 impl Bencode {
     fn get(&self, key: &str) -> Option<&Bencode> {
-        match self {
-            Bencode::Dict(map) => map.get(key.as_bytes()),
-            _ => None,
-        }
+        match self { Bencode::Dict(m) => m.get(key.as_bytes()), _ => None }
     }
-
     fn int(&self) -> Option<i64> {
-        match self {
-            Bencode::Int(value) => Some(*value),
-            _ => None,
-        }
+        match self { Bencode::Int(v) => Some(*v), _ => None }
     }
-
     fn text(&self) -> Option<String> {
-        match self {
-            Bencode::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-            _ => None,
-        }
+        match self { Bencode::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()), _ => None }
     }
-
     fn list(&self) -> Option<&[Bencode]> {
-        match self {
-            Bencode::List(items) => Some(items),
-            _ => None,
-        }
+        match self { Bencode::List(v) => Some(v), _ => None }
     }
 }
 
 fn parse(data: &[u8], pos: &mut usize, depth: usize) -> Option<Bencode> {
-    if depth > 64 {
-        return None;
-    }
+    if depth > 64 { return None; }
     match *data.get(*pos)? {
         b'i' => {
             let end = *pos + data[*pos..].iter().position(|&b| b == b'e')?;
-            let value = std::str::from_utf8(&data[*pos + 1..end]).ok()?.parse().ok()?;
+            let val = std::str::from_utf8(&data[*pos + 1..end]).ok()?.parse().ok()?;
             *pos = end + 1;
-            Some(Bencode::Int(value))
+            Some(Bencode::Int(val))
         }
         b'l' => {
             *pos += 1;
             let mut items = Vec::new();
-            while *data.get(*pos)? != b'e' {
-                items.push(parse(data, pos, depth + 1)?);
-            }
+            while *data.get(*pos)? != b'e' { items.push(parse(data, pos, depth + 1)?); }
             *pos += 1;
             Some(Bencode::List(items))
         }
@@ -63,10 +44,8 @@ fn parse(data: &[u8], pos: &mut usize, depth: usize) -> Option<Bencode> {
             *pos += 1;
             let mut map = BTreeMap::new();
             while *data.get(*pos)? != b'e' {
-                let Bencode::Bytes(key) = parse(data, pos, depth + 1)? else {
-                    return None;
-                };
-                map.insert(key, parse(data, pos, depth + 1)?);
+                let Bencode::Bytes(k) = parse(data, pos, depth + 1)? else { return None };
+                map.insert(k, parse(data, pos, depth + 1)?);
             }
             *pos += 1;
             Some(Bencode::Dict(map))
@@ -102,25 +81,18 @@ pub fn torrent_files(dir: &Path, info_hash: &str) -> Option<Vec<TorrentFileInfo>
         return None;
     }
     let data = std::fs::read(dir.join(format!("{}.torrent", info_hash.to_ascii_lowercase()))).ok()?;
-    let mut pos = 0;
-    let root = parse(&data, &mut pos, 0)?;
+    let root = parse(&data, &mut 0, 0)?;
     let info = root.get("info")?;
     let name = info.get("name.utf-8").or_else(|| info.get("name"))?.text()?;
 
     let mut entries = Vec::new();
     if let Some(files) = info.get("files").and_then(Bencode::list) {
-        for file in files {
-            let length = file.get("length")?.int()?;
-            let parts = file
-                .get("path.utf-8")
-                .or_else(|| file.get("path"))?
-                .list()?
-                .iter()
-                .map(Bencode::text)
-                .collect::<Option<Vec<_>>>()?;
+        for f in files {
+            let parts = f.get("path.utf-8").or_else(|| f.get("path"))?.list()?
+                .iter().map(Bencode::text).collect::<Option<Vec<_>>>()?;
             let mut full = vec![name.clone()];
             full.extend(parts);
-            entries.push((full, length));
+            entries.push((full, f.get("length")?.int()?));
         }
     } else {
         entries.push((vec![name], info.get("length")?.int()?));
@@ -129,19 +101,16 @@ pub fn torrent_files(dir: &Path, info_hash: &str) -> Option<Vec<TorrentFileInfo>
     let mut offset = 0i64;
     let mut out = Vec::with_capacity(entries.len());
     for (index, (parts, length)) in entries.into_iter().enumerate() {
-        let Some(path) = safe_join(dir, &parts) else {
-            offset += length;
-            continue;
-        };
-        let on_disk = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len() as i64);
-        out.push(TorrentFileInfo {
-            index: index as i32,
-            path: path.to_string_lossy().into_owned(),
-            length,
-            offset,
-            completed: if on_disk == Some(length) { length } else { 0 },
-            selected: false,
-        });
+        if let Some(path) = safe_join(dir, &parts) {
+            let on_disk = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len() as i64);
+            out.push(TorrentFileInfo {
+                index: index as i32,
+                path: path.to_string_lossy().into_owned(),
+                length,
+                offset,
+                completed: if on_disk == Some(length) { length } else { 0 },
+            });
+        }
         offset += length;
     }
     Some(out)

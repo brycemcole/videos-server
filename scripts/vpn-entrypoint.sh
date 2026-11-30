@@ -1,13 +1,10 @@
 #!/bin/sh
 # Isolated Proton WireGuard killswitch container running ONLY torrentd.
-# Hot-reloads wg.conf and updates torrentd's NAT-PMP listen port live over Unix socket
-# without ever restarting streamd or interrupting active playback.
 set -eu
 
 CONF=/config/wg.conf
 SOCK=/run/videos/torrentd.sock
 CACHE_DIR=${CACHE_DIR:-/home/bryce/stremio-cache}
-
 GW=$(ip route show default | awk '{print $3; exit}')
 
 apply_wg() {
@@ -16,16 +13,9 @@ apply_wg() {
   EP_IP=${ENDPOINT% *}
   EP_PORT=${ENDPOINT#* }
 
-  if ! ip link show wg0 >/dev/null 2>&1; then
-    if ! ip link add wg0 type wireguard 2>/dev/null; then
-      WG_PROCESS_FOREGROUND=0 wireguard-go wg0
-    fi
-  fi
-
+  ip link show wg0 >/dev/null 2>&1 || ip link add wg0 type wireguard 2>/dev/null || WG_PROCESS_FOREGROUND=0 wireguard-go wg0
   grep -vE '^(Address|DNS|ListenPort|FwMark|MTU) *=' "$CONF" > /tmp/wg.conf
-  wg setconf wg0 /tmp/wg.conf
-  rm -f /tmp/wg.conf
-
+  wg setconf wg0 /tmp/wg.conf && rm -f /tmp/wg.conf
   ip addr replace "$ADDR" dev wg0
   ip link set wg0 mtu 1420 up
   ip route replace "$EP_IP/32" via "$GW" dev eth0
@@ -54,9 +44,7 @@ NFT
   echo "vpn: configured wg0 -> $EP_IP:$EP_PORT (kernel=$(ip -d link show wg0 | grep -c wireguard || true))"
 }
 
-pmp() {
-  natpmpc -g 10.2.0.1 -a 1 0 udp 60 2>/dev/null | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
-}
+pmp() { natpmpc -g 10.2.0.1 -a 1 0 udp 60 2>/dev/null | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'; }
 
 apply_wg
 CONF_HASH=$(sha256sum "$CONF" | awk '{print $1}')
@@ -72,7 +60,6 @@ fi
 
 mkdir -p /run/videos
 chown 1000:1000 /run/videos 2>/dev/null || true
-
 su-exec 1000:1000 /usr/local/bin/torrentd "$CACHE_DIR" "$SOCK" &
 DAEMON=$!
 trap 'kill -TERM $DAEMON 2>/dev/null; wait $DAEMON 2>/dev/null || true; exit 0' TERM INT
@@ -80,13 +67,11 @@ trap 'kill -TERM $DAEMON 2>/dev/null; wait $DAEMON 2>/dev/null || true; exit 0' 
 fails=0
 while kill -0 "$DAEMON" 2>/dev/null; do
   sleep 45 & wait $! || true
-
   NEW_HASH=$(sha256sum "$CONF" 2>/dev/null | awk '{print $1}' || true)
   if [ -n "$NEW_HASH" ] && [ "$NEW_HASH" != "$CONF_HASH" ]; then
     echo "vpn: wg.conf changed; hot-reloading tunnel in place"
     apply_wg && CONF_HASH="$NEW_HASH"
   fi
-
   NEW=$(pmp || true)
   if [ -n "$NEW" ]; then
     natpmpc -g 10.2.0.1 -a "$NEW" "$NEW" tcp 60 >/dev/null 2>&1 || true
@@ -96,21 +81,17 @@ while kill -0 "$DAEMON" 2>/dev/null; do
       FWD="$NEW"
     fi
   fi
-
   last=$(wg show wg0 latest-handshakes | awk '{print $2; exit}')
-  now=$(date +%s)
-  if [ -z "$NEW" ] || [ $(( now - ${last:-0} )) -gt 300 ]; then
+  if [ -z "$NEW" ] || [ $(( $(date +%s) - ${last:-0} )) -gt 300 ]; then
     fails=$((fails + 1))
   else
     fails=0
   fi
-
   if [ "$fails" -ge 4 ]; then
     echo "vpn: tunnel stalled ($fails checks); re-applying wg0 in place"
     apply_wg || true
     fails=0
   fi
 done
-
 wait "$DAEMON" || true
 exit 1
