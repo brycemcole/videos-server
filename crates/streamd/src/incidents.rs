@@ -10,6 +10,21 @@ use tracing::{info, warn};
 const DEDUPE_COOLDOWN_MS: i64 = 30 * 60 * 1000;
 const MAX_DISPATCHES_PER_HOUR: usize = 3;
 const LOG_RING_CAP: usize = 120;
+const MAX_TEXT: usize = 1000;
+const MAX_CLIENT_LOGS: usize = 16 * 1024;
+
+pub fn clean_id(raw: &str, max: usize) -> Option<String> {
+    let t = raw.trim();
+    (!t.is_empty() && t.len() <= max && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))).then(|| t.to_string())
+}
+
+pub fn clean_text(raw: &str, max: usize) -> String {
+    raw.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).take(max).collect()
+}
+
+pub fn clean_client_logs(raw: Option<&str>) -> Option<String> {
+    raw.map(|l| clean_text(l, MAX_CLIENT_LOGS))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +51,7 @@ pub struct IncidentSubmitResult {
 pub struct IncidentManager {
     db: Db,
     webhook_url: Option<String>,
+    dispatch_token: Option<String>,
     ntfy_url: Option<String>,
     http: reqwest::Client,
     recent_fingerprints: Arc<DashMap<String, i64>>,
@@ -49,6 +65,7 @@ impl IncidentManager {
         Self {
             db,
             webhook_url,
+            dispatch_token: std::env::var("INCIDENT_DISPATCH_TOKEN").ok().filter(|t| t.len() >= 24),
             ntfy_url,
             http,
             recent_fingerprints: Arc::new(DashMap::new()),
@@ -82,8 +99,16 @@ impl IncidentManager {
         extra_context: Value,
     ) -> IncidentSubmitResult {
         let now = now_ms();
-        let diag = diagnostic_id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("SRV{:05X}", (now as u64) & 0xFFFFF));
-        let clean_code: String = code.trim().chars().take(64).collect();
+        let diag = diagnostic_id.and_then(|s| clean_id(&s, 40)).unwrap_or_else(|| format!("SRV{:05X}", (now as u64) & 0xFFFFF));
+        let clean_code: String = clean_id(code, 64).unwrap_or_else(|| "INVALID_CODE".into());
+        let message = clean_text(message, MAX_TEXT);
+        let message = message.as_str();
+        let media_type = media_type.and_then(|v| clean_id(v, 32));
+        let media_type = media_type.as_deref();
+        let media_id = media_id.and_then(|v| clean_id(v, 120));
+        let media_id = media_id.as_deref();
+        let platform = platform.map(|v| clean_text(v, 64));
+        let platform = platform.as_deref();
         let fingerprint = format!("{clean_code}:{}", media_id.unwrap_or("global"));
         let incident_id = format!("inc-{}-{diag}", now / 1000);
 
@@ -104,7 +129,7 @@ impl IncidentManager {
             while times.front().is_some_and(|&t| now - t > 3_600_000) { times.pop_front(); }
             if times.len() < MAX_DISPATCHES_PER_HOUR { times.push_back(now); true } else { false }
         };
-        let dispatched = can_dispatch && self.webhook_url.is_some();
+        let dispatched = can_dispatch && self.webhook_url.is_some() && self.dispatch_token.is_some();
 
         let record = IncidentRecord {
             id: incident_id.clone(), fingerprint, source: source.into(), diagnostic_id: diag.clone(),
@@ -128,18 +153,26 @@ impl IncidentManager {
             tokio::spawn(async move { let _ = http.post(url).header("Title", title).body(body).send().await; });
         }
         if dispatched {
-            if let Some(url) = self.webhook_url.clone() {
+            if let (Some(url), Some(token)) = (self.webhook_url.clone(), self.dispatch_token.clone()) {
                 let (http, iid) = (self.http.clone(), incident_id.clone());
                 tokio::spawn(async move {
-                    match http.post(&url).json(&payload).send().await {
-                        Ok(r) if r.status().is_success() => info!("incident {iid} dispatched to Codex webhook"),
-                        Ok(r) => warn!("incident webhook returned HTTP {} for {iid}", r.status()),
-                        Err(e) => warn!("incident webhook failed for {iid}: {e}"),
+                    match http.post(&url).bearer_auth(token).json(&payload).send().await {
+                        Ok(r) if r.status().is_success() => info!("incident {iid} forwarded to incident recorder"),
+                        Ok(r) => warn!("incident recorder returned HTTP {} for {iid}", r.status()),
+                        Err(e) => warn!("incident recorder failed for {iid}: {e}"),
                     }
                 });
             }
         }
         IncidentSubmitResult { id: incident_id, deduplicated: false, dispatched }
+    }
+
+    pub fn authorize(&self, bearer: Option<&str>) -> bool {
+        use subtle::ConstantTimeEq;
+        match (&self.dispatch_token, bearer.and_then(|h| h.strip_prefix("Bearer "))) {
+            (Some(t), Some(p)) => t.as_bytes().ct_eq(p.as_bytes()).into(),
+            _ => false,
+        }
     }
 
     pub fn resolve(&self, id: &str) -> bool {

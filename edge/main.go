@@ -1,23 +1,28 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 type routingFile struct {
-	Active   string                       `json:"active"`
-	Releases map[string]struct{ Host string `json:"host"` } `json:"releases"`
+	Active   string `json:"active"`
+	Releases map[string]struct {
+		Host string `json:"host"`
+	} `json:"releases"`
 }
 
 type routeTable struct {
@@ -27,13 +32,13 @@ type routeTable struct {
 
 type edge struct {
 	file  string
-	mu    sync.Mutex
+	mu    sync.Mutex // serializes refreshes; requests never take it
 	last  os.FileInfo
-	table *routeTable
+	table atomic.Pointer[routeTable]
 }
 
 var (
-	ports = map[string]string{"lan": "7477", "tailnet": "7480", "away": "7478"}
+	ports             = map[string]string{"lan": "7477", "tailnet": "7480", "away": "7478"}
 	upstreamTransport = &http.Transport{
 		DisableCompression:  true,
 		DialContext:         (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -55,34 +60,46 @@ func safeRelease(v string) bool {
 	return true
 }
 
+// routes returns the current immutable snapshot without touching the filesystem.
 func (e *edge) routes() *routeTable {
+	return e.table.Load()
+}
+
+// refresh reloads the routing file when it changed, keeping the last known good table on any problem.
+func (e *edge) refresh() *routeTable {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	current := e.table.Load()
 	file, err := os.Open(e.file)
 	if err != nil {
-		return e.table
+		return current
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || e.last != nil && os.SameFile(info, e.last) && info.ModTime() == e.last.ModTime() {
-		return e.table
+	if err != nil || e.last != nil && os.SameFile(info, e.last) && info.ModTime().Equal(e.last.ModTime()) && info.Size() == e.last.Size() {
+		return current
 	}
 	var cfg routingFile
 	if err := json.NewDecoder(file).Decode(&cfg); err != nil {
 		log.Print("could not read routing table")
-		return e.table
+		return current
 	}
 	table := &routeTable{active: cfg.Active, targets: make(map[string]map[string]*httputil.ReverseProxy)}
 	for id, rel := range cfg.Releases {
 		if !safeRelease(id) || rel.Host == "" || strings.ContainsAny(rel.Host, ":/ \\@") {
-			return e.table
+			log.Print("routing table rejected: invalid release entry")
+			return current
 		}
 		byPort := make(map[string]*httputil.ReverseProxy, len(ports))
 		for netName, port := range ports {
 			proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: net.JoinHostPort(rel.Host, port)})
 			proxy.Transport = upstreamTransport
 			proxy.FlushInterval = -1
-			proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+			release, netName := id, netName
+			proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+				if !errors.Is(err, context.Canceled) {
+					log.Printf("proxy error release=%s network=%s method=%s: %v", release, netName, r.Method, err)
+				}
 				http.Error(w, "Playback upstream unavailable", http.StatusBadGateway)
 			}
 			byPort[netName] = proxy
@@ -90,16 +107,55 @@ func (e *edge) routes() *routeTable {
 		table.targets[id] = byPort
 	}
 	if table.targets[cfg.Active] == nil || table.targets["legacy"] == nil {
-		return e.table
+		log.Print("routing table rejected: missing active or legacy release")
+		return current
 	}
-	e.last, e.table = info, table
+	e.last = info
+	e.table.Store(table)
 	return table
+}
+
+// ambiguousPath rejects paths that different layers could interpret differently.
+func ambiguousPath(r *http.Request) bool {
+	raw := r.URL.EscapedPath()
+	low := strings.ToLower(raw)
+	if strings.Contains(raw, "\\") || strings.Contains(raw, "//") || strings.Contains(low, "%2f") || strings.Contains(low, "%5c") || strings.Contains(low, "%00") || strings.Contains(low, "%2e") || strings.Contains(low, "%25") {
+		return true
+	}
+	for _, seg := range strings.Split(r.URL.Path, "/") {
+		if seg == "." || seg == ".." || strings.EqualFold(seg, "internal-source") {
+			return true
+		}
+		for _, ch := range seg {
+			if ch < 0x20 || ch == 0x7f {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *edge) watch(ctx context.Context, every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			e.refresh()
+		}
+	}
 }
 
 func (e *edge) request(network string, w http.ResponseWriter, r *http.Request) {
 	table := e.routes()
 	if table == nil {
 		http.Error(w, "Playback routing unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if ambiguousPath(r) {
+		http.NotFound(w, r)
 		return
 	}
 	parts := strings.Split(r.URL.EscapedPath(), "/")
@@ -141,10 +197,14 @@ func (e *edge) request(network string, w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	e := &edge{file: os.Getenv("VIDEOS_ROUTE_FILE")}
-	if e.routes() == nil {
+	if e.refresh() == nil {
 		log.Fatal(errors.New("invalid initial routing table"))
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go e.watch(ctx, time.Second)
 	errs := make(chan error, len(ports))
+	var servers []*http.Server
 	for network, port := range ports {
 		network := network
 		ln, err := net.Listen("tcp4", ":"+port)
@@ -157,6 +217,25 @@ func main() {
 			Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { e.request(network, w, r) }),
 		}
 		go func() { errs <- srv.Serve(ln) }()
+		servers = append(servers, srv)
 	}
-	log.Fatal(fmt.Errorf("edge listener stopped: %w", <-errs))
+	var failure error
+	select {
+	case <-ctx.Done():
+		log.Print("shutting down")
+	case failure = <-errs:
+		log.Printf("edge listener stopped: %v", failure)
+	}
+	stop()
+	grace, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		if err := srv.Shutdown(grace); err != nil {
+			srv.Close()
+		}
+	}
+	upstreamTransport.CloseIdleConnections()
+	if failure != nil {
+		os.Exit(1)
+	}
 }

@@ -28,7 +28,7 @@ upload=$(dev mini 'mkdir -p ~/videos-deploy && mktemp -d ~/videos-deploy/upload.
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"; dev mini "rm -rf -- $upload" || true' EXIT
 tar cf - --exclude target --exclude .git --exclude .DS_Store . | dev mini "tar xf - -C $upload"
-if [[ $mode != --activate ]] && ! dev mini 'docker inspect videos-edge >/dev/null 2>&1'; then
+if [[ $mode != --activate ]]; then
   arch=$(dev mini uname -m)
   case "$arch" in aarch64) goarch=arm64 ;; x86_64) goarch=amd64 ;; *) print -u2 "Unsupported arch $arch"; exit 1 ;; esac
   CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -o "$scratch/videos-edge" ./edge/main.go

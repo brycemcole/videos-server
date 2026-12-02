@@ -118,14 +118,14 @@ pub struct TorrentClient {
 }
 
 impl TorrentClient {
-    pub fn new(sock_path: PathBuf) -> Self {
+    pub fn new(sock_path: PathBuf, shutdown: tokio_util::sync::CancellationToken) -> Self {
         let client = Self {
             sock_path, next_id: Arc::new(AtomicU64::new(1)), connected: Arc::new(AtomicBool::new(false)),
             tx: Arc::new(tokio::sync::RwLock::new(None)), pending: Arc::new(DashMap::new()),
             events_tx: broadcast::channel(512).0, pieces: Arc::new(DashMap::new()),
         };
         let bg = client.clone();
-        tokio::spawn(async move { bg.connection_loop().await; });
+        tokio::spawn(async move { shutdown.run_until_cancelled(bg.connection_loop()).await; });
         client
     }
 

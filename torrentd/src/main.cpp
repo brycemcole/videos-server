@@ -149,6 +149,7 @@ void append_trackers(const json& req, std::vector<std::string>& dst) {
 struct TorrentJob {
     std::string info_hash;
     lt::torrent_handle handle;
+    std::shared_ptr<const lt::torrent_info> ti;
     std::set<int> selected;
     int primary = 0;
     std::unordered_map<int, int64_t> offsets;
@@ -158,10 +159,36 @@ struct TorrentJob {
     int eof_streak = 0;
     std::optional<int> last_download_limit;
     bool metadata_announced = false;
+    bool rejected = false;
 };
 
+constexpr int kMaxFileIndex = 100000;
+
+struct PathEscapeError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct CachedStatus { lt::torrent_status st; Clock::time_point at{}; };
+
+// Per-file bytes completed at piece granularity, computed from a piece bitfield without asking the session thread.
+std::vector<int64_t> piece_file_progress(const lt::torrent_info& ti, const lt::typed_bitfield<lt::piece_index_t>& have) {
+    const auto& fs = ti.files();
+    const int64_t plen = ti.piece_length();
+    std::vector<int64_t> out(static_cast<size_t>(fs.num_files()), 0);
+    for (int i = 0; i < fs.num_files(); ++i) {
+        int64_t start = fs.file_offset(lt::file_index_t{i}), len = fs.file_size(lt::file_index_t{i});
+        if (len <= 0) continue;
+        int64_t end = start + len;
+        for (int64_t p = start / plen; p * plen < end && p < have.size(); ++p) {
+            if (!have.get_bit(lt::piece_index_t{static_cast<int>(p)})) continue;
+            out[static_cast<size_t>(i)] += std::min(end, (p + 1) * plen) - std::max(start, p * plen);
+        }
+    }
+    return out;
+}
+
 struct MetadataProbe { lt::torrent_handle handle; Clock::time_point until{}; };
-struct ClientConn { int fd = -1; std::string in_buf, out_buf; bool subscribed = false; };
+struct ClientConn { int fd = -1; std::string in_buf, out_buf; bool subscribed = false; bool dead = false; };
 
 class TorrentDaemon {
 public:
@@ -206,37 +233,71 @@ public:
     void run() {
         auto last_stats = Clock::now(), last_storage = last_stats, last_resume = last_stats, last_piece = last_stats;
         while (!g_stop.load(std::memory_order_relaxed)) {
+            // pfds[2 + i] describes clients_[i] only for the clients present now; later additions wait until the sweep ends.
+            const size_t polled = clients_.size();
             std::vector<pollfd> pfds{{g_wake_fd, POLLIN, 0}, {listen_fd_, POLLIN, 0}};
             for (const auto& c : clients_) pfds.push_back({c.fd, short(POLLIN | (c.out_buf.empty() ? 0 : POLLOUT)), 0});
 
             int ret = ::poll(pfds.data(), pfds.size(), pending_pieces_.empty() ? 500 : 50);
             if (ret < 0 && errno != EINTR) { std::cerr << "torrentd: poll error: " << std::strerror(errno) << "\n"; break; }
+            if (ret < 0) continue;
             if (pfds[0].revents & POLLIN) { uint64_t v = 0; while (::read(g_wake_fd, &v, sizeof(v)) > 0) {} }
+
+            for (size_t i = 0; i < polled; ++i) {
+                ClientConn& c = clients_[i];
+                if (c.dead) continue;
+                short rev = pfds[2 + i].revents;
+                if ((rev & (POLLERR | POLLHUP | POLLNVAL)) != 0
+                    || ((rev & POLLIN) && !read_client(c))
+                    || ((rev & POLLOUT) && !flush_client(c))) c.dead = true;
+            }
+            sweep_clients();
             if (pfds[1].revents & POLLIN) accept_clients();
 
-            for (size_t i = 0; i < clients_.size(); ) {
-                short rev = pfds[2 + i].revents;
-                bool dead = (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0
-                    || ((rev & POLLIN) && !read_client(clients_[i]))
-                    || ((rev & POLLOUT) && !flush_client(clients_[i]));
-                if (dead) {
-                    ::close(clients_[i].fd);
-                    clients_.erase(clients_.begin() + static_cast<ptrdiff_t>(i));
-                } else {
-                    ++i;
-                }
-            }
-
             drain_alerts();
+            reap_rejected();
             auto now = Clock::now();
             if (!pending_pieces_.empty() && now - last_piece >= std::chrono::milliseconds(50)) { flush_piece_events(); last_piece = now; }
             if (now - last_storage >= std::chrono::seconds(5)) { check_storage(); check_probes(now); last_storage = now; }
-            if (now - last_stats >= std::chrono::seconds(1)) { emit_stats_if_active(); last_stats = now; }
+            if (now - last_stats >= std::chrono::seconds(1)) {
+                emit_stats_if_active();
+                if (!jobs_.empty() || !probes_.empty()) session_->post_torrent_updates(lt::torrent_handle::query_pieces);
+                last_stats = now;
+            }
             if (now - last_resume >= std::chrono::seconds(60)) { save_all_resume_data(); last_resume = now; }
         }
     }
 
 private:
+    void sweep_clients() {
+        for (auto& c : clients_) if (c.dead && c.fd >= 0) { ::close(c.fd); c.fd = -1; }
+        clients_.erase(std::remove_if(clients_.begin(), clients_.end(), [](const ClientConn& c) { return c.dead; }), clients_.end());
+    }
+
+    // Fresh alert-fed status when available; otherwise one synchronous query.
+    lt::torrent_status status_of(const std::string& digest, const lt::torrent_handle& h) {
+        if (auto it = status_cache_.find(digest); it != status_cache_.end())
+            return it->second.st;
+        lt::torrent_status st = h.status(lt::torrent_handle::query_pieces);
+        status_cache_[digest] = {st, Clock::now()};
+        return st;
+    }
+
+    void reap_rejected() {
+        for (auto it = jobs_.begin(); it != jobs_.end(); ) {
+            if (it->second.rejected) { drop_job_state(it->first); it = jobs_.erase(it); }
+            else ++it;
+        }
+    }
+
+    void drop_job_state(const std::string& digest) {
+        resume_pending_.erase(digest);
+        status_cache_.erase(digest);
+        pending_pieces_.erase(digest);
+        std::error_code ec;
+        fs::remove(cache_dir_ / (digest + ".fastresume"), ec);
+    }
+
     void apply_interface_settings(lt::settings_pack& sp) {
         if (!interface_.empty()) sp.set_str(lt::settings_pack::outgoing_interfaces, interface_);
         std::string host = interface_.empty() ? "0.0.0.0" : interface_;
@@ -254,9 +315,13 @@ private:
         std::string sp = socket_path_.string();
         if (sp.size() >= sizeof(addr.sun_path)) throw std::runtime_error("socket path too long: " + sp);
         std::strncpy(addr.sun_path, sp.c_str(), sizeof(addr.sun_path) - 1);
-        if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-            throw std::runtime_error("bind() failed: " + std::string(std::strerror(errno)));
-        ::chmod(sp.c_str(), 0666);
+        // Create the socket owner-only from the start so there is no window with wider access.
+        mode_t old_umask = ::umask(0077);
+        int brc = ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        int berr = errno;
+        ::umask(old_umask);
+        if (brc < 0) throw std::runtime_error("bind() failed: " + std::string(std::strerror(berr)));
+        ::chmod(sp.c_str(), 0600);
         if (::listen(listen_fd_, 16) < 0)
             throw std::runtime_error("listen() failed: " + std::string(std::strerror(errno)));
         std::cerr << "torrentd: listening on " << sp << " (libtorrent " << lt::version() << ", port " << listen_port_ << ")\n";
@@ -309,7 +374,7 @@ private:
 
     void broadcast_event(const json& ev) {
         std::string payload = ev.dump() + "\n";
-        for (auto& c : clients_) if (c.subscribed) send_raw(c, payload);
+        for (auto& c : clients_) if (c.subscribed && !c.dead) send_raw(c, payload);
     }
 
     void handle_line(ClientConn& c, const std::string& line) {
@@ -413,12 +478,11 @@ private:
             job.deadlines.clear();
         }
         for (int i = 0; i < nfiles; ++i) {
-            if (!path_within_dir(cache_dir_, cache_dir_ / fs.file_path(lt::file_index_t{i}))) {
-                session_->remove_torrent(job.handle);
-                throw std::runtime_error("torrent file path escapes cache directory");
-            }
+            if (!path_within_dir(cache_dir_, cache_dir_ / fs.file_path(lt::file_index_t{i})))
+                throw PathEscapeError("torrent file path escapes cache directory");
         }
         job.error.clear();
+        job.ti = ti;
         job.handle.prioritize_files(make_file_priorities(nfiles, job.selected, job.primary));
         job.handle.set_flags(lt::torrent_flags::sequential_download);
         save_torrent_file(job.info_hash, ti);
@@ -437,8 +501,16 @@ private:
     }
 
     void try_configure(TorrentJob& job, bool emit_error) {
-        if (job.configured) return;
+        if (job.configured || job.rejected) return;
         try { apply_selection(job); }
+        catch (const PathEscapeError& e) {
+            // The job stays in the map until callers finish iterating; reap_rejected() erases it.
+            job.error = e.what();
+            job.rejected = true;
+            job.configured = true;
+            try { session_->remove_torrent(job.handle); } catch (...) {}
+            broadcast_event({{"event", "error"}, {"info_hash", job.info_hash}, {"message", e.what()}});
+        }
         catch (const std::exception& e) {
             job.error = e.what();
             job.configured = true;
@@ -462,23 +534,45 @@ private:
         return arr;
     }
 
+    json rejected_status_json(const TorrentJob& job) {
+        return {{"info_hash", job.info_hash}, {"status", "error"}, {"error", job.error}};
+    }
+
+    // On-demand status: queries the session thread directly (used for explicit client requests).
     json build_status_json(TorrentJob& job, bool include_bitfield) {
-        auto flags = include_bitfield ? (lt::torrent_handle::query_pieces | lt::torrent_handle::query_name) : lt::torrent_handle::query_name;
-        lt::torrent_status st = job.handle.status(flags);
+        if (job.rejected) return rejected_status_json(job);
+        lt::torrent_status st = job.handle.status(lt::torrent_handle::query_pieces | lt::torrent_handle::query_name);
+        status_cache_[job.info_hash] = {st, Clock::now()};
+        std::vector<int64_t> prog;
+        if (st.has_metadata) {
+            try_configure(job, false);
+            if (job.rejected) return rejected_status_json(job);
+            if (!job.ti) job.ti = job.handle.torrent_file();
+            if (job.ti) job.handle.file_progress(prog, lt::torrent_handle::piece_granularity);
+        }
+        return compose_status(job, st, prog, include_bitfield);
+    }
+
+    // Periodic status: built from the latest state_update_alert snapshot, no session-thread round trip.
+    json build_cached_status_json(TorrentJob& job) {
+        if (job.rejected) return rejected_status_json(job);
+        auto it = status_cache_.find(job.info_hash);
+        if (it == status_cache_.end()) return build_status_json(job, false);
+        std::vector<int64_t> prog;
+        if (it->second.st.has_metadata && job.ti) prog = piece_file_progress(*job.ti, it->second.st.pieces);
+        return compose_status(job, it->second.st, prog, false);
+    }
+
+    json compose_status(TorrentJob& job, const lt::torrent_status& st, const std::vector<int64_t>& prog, bool include_bitfield) {
         json files = json::array();
         int64_t total_selected = 0;
         int piece_length = 0, num_pieces = 0;
-        if (st.has_metadata) {
-            try_configure(job, false);
-            if (auto ti = job.handle.torrent_file()) {
-                piece_length = ti->piece_length();
-                num_pieces = ti->num_pieces();
-                std::vector<int64_t> prog;
-                job.handle.file_progress(prog, lt::torrent_handle::piece_granularity);
-                files = build_files_json(job, *ti, prog);
-                const auto& fs = ti->files();
-                for (int idx : job.selected) if (idx >= 0 && idx < fs.num_files()) total_selected += fs.file_size(lt::file_index_t{idx});
-            }
+        if (st.has_metadata && job.ti) {
+            piece_length = job.ti->piece_length();
+            num_pieces = job.ti->num_pieces();
+            files = build_files_json(job, *job.ti, prog);
+            const auto& fs = job.ti->files();
+            for (int idx : job.selected) if (idx >= 0 && idx < fs.num_files()) total_selected += fs.file_size(lt::file_index_t{idx});
         }
         bool checking = st.state == lt::torrent_status::checking_files || st.state == lt::torrent_status::checking_resume_data;
         std::string err = !job.error.empty() ? job.error : (st.errc ? st.errc.message() : "");
@@ -512,6 +606,7 @@ private:
         if (it == probes_.end()) return;
         lt::torrent_handle h = it->second.handle;
         probes_.erase(it);
+        status_cache_.erase(digest);
         if (h.is_valid()) {
             if (h.status().has_metadata) save_torrent_file(digest, h.torrent_file());
             session_->remove_torrent(h);
@@ -526,9 +621,9 @@ private:
         std::error_code ec;
         if (fs::exists(cache_dir_ / (digest + ".torrent"), ec)) return {{"phase", "ready"}};
         if (auto it = jobs_.find(digest); it != jobs_.end())
-            return {{"phase", it->second.handle.status().has_metadata ? "ready" : "pending"}};
+            return {{"phase", status_of(digest, it->second.handle).has_metadata ? "ready" : "pending"}};
         if (auto it = probes_.find(digest); it != probes_.end()) {
-            if (it->second.handle.status().has_metadata) { finish_probe(digest); return {{"phase", "ready"}}; }
+            if (status_of(digest, it->second.handle).has_metadata) { finish_probe(digest); return {{"phase", "ready"}}; }
             return {{"phase", "pending"}};
         }
         if (auto it = probe_cooldowns_.find(digest); it != probe_cooldowns_.end() && Clock::now() - it->second < std::chrono::seconds(60))
@@ -551,19 +646,17 @@ private:
         if (!is_valid_hash(digest)) throw std::runtime_error("invalid info_hash");
         std::set<int> selected;
         if (req.contains("file_indexes") && req["file_indexes"].is_array()) {
-            for (const auto& v : req["file_indexes"]) {
-                int idx = v.get<int>();
-                if (idx < 0) throw std::runtime_error("negative file index");
-                selected.insert(idx);
-            }
+            for (const auto& v : req["file_indexes"]) selected.insert(parse_file_index(v));
         } else {
-            selected.insert(req.value("file_index", 0));
+            selected.insert(parse_file_index(req.value("file_index", 0)));
         }
         if (selected.empty()) selected.insert(0);
         if (probes_.count(digest)) finish_probe(digest);
 
         if (auto it = jobs_.find(digest); it != jobs_.end()) {
             TorrentJob& job = it->second;
+            if (job.rejected) throw std::runtime_error("download rejected: " + job.error);
+            check_indexes_against_metadata(job, selected);
             job.selected.insert(selected.begin(), selected.end());
             if (req.contains("primary") && req["primary"].is_number_integer()) {
                 int p = req["primary"].get<int>();
@@ -596,8 +689,10 @@ private:
         if (!selected.count(primary)) primary = *selected.begin();
 
         if (params.ti) {
+            if (*selected.rbegin() >= params.ti->num_files()) throw std::runtime_error("selected file index out of bounds");
             params.file_priorities = make_file_priorities(params.ti->num_files(), selected, primary);
         } else {
+            // Indexes were bounded by kMaxFileIndex above, so this allocation is bounded.
             params.file_priorities.assign(static_cast<size_t>(*selected.rbegin() + 1), lt::dont_download);
             for (int idx : selected) params.file_priorities[static_cast<size_t>(idx)] = lt::top_priority;
         }
@@ -612,9 +707,30 @@ private:
         job.offsets[primary] = 0;
 
         auto [it, _] = jobs_.emplace(digest, std::move(job));
-        apply_selection(it->second);
+        try {
+            apply_selection(it->second);
+        } catch (...) {
+            // Not iterating jobs_ here, so the rejected job can be removed completely before reporting the error.
+            try { session_->remove_torrent(it->second.handle); } catch (...) {}
+            drop_job_state(digest);
+            jobs_.erase(it);
+            throw;
+        }
         apply_focus();
         return build_status_json(it->second, true);
+    }
+
+    static int parse_file_index(const json& v) {
+        int idx = v.get<int>();
+        if (idx < 0) throw std::runtime_error("negative file index");
+        if (idx > kMaxFileIndex) throw std::runtime_error("file index out of range");
+        return idx;
+    }
+
+    void check_indexes_against_metadata(TorrentJob& job, const std::set<int>& indexes) {
+        if (indexes.empty()) return;
+        auto ti = job.ti ? job.ti : job.handle.torrent_file();
+        if (ti && *indexes.rbegin() >= ti->num_files()) throw std::runtime_error("selected file index out of bounds");
     }
 
     void cmd_discard_file(TorrentJob& job, int index) {
@@ -653,6 +769,7 @@ private:
         job.handle = session_->add_torrent(std::move(p));
         job.handle.set_max_connections(80);
         job.configured = false;
+        status_cache_.erase(job.info_hash);
         job.deadlines.clear();
         job.last_download_limit.reset();
         apply_selection(job);
@@ -693,12 +810,14 @@ private:
         auto it = jobs_.find(digest);
         if (it == jobs_.end()) throw std::runtime_error("download not found");
         TorrentJob& job = it->second;
+        if (job.rejected) throw std::runtime_error("download rejected: " + job.error);
 
         if (cmd == "get_status") return build_status_json(job, req.value("bitfield", true));
         if (cmd == "select_files") {
             std::set<int> sel;
-            for (const auto& v : req.at("file_indexes")) sel.insert(v.get<int>());
+            for (const auto& v : req.at("file_indexes")) sel.insert(parse_file_index(v));
             if (sel.empty()) throw std::runtime_error("empty file_indexes");
+            check_indexes_against_metadata(job, sel);
             job.selected = std::move(sel);
             if (req.contains("primary") && req["primary"].is_number_integer() && job.selected.count(req["primary"].get<int>()))
                 job.primary = req["primary"].get<int>();
@@ -719,9 +838,7 @@ private:
         if (cmd == "remove_torrent") {
             session_->remove_torrent(job.handle, req.value("delete_files", false) ? lt::session::delete_files : lt::remove_flags_t{});
             jobs_.erase(it);
-            resume_pending_.erase(digest);
-            std::error_code ec;
-            fs::remove(cache_dir_ / (digest + ".fastresume"), ec);
+            drop_job_state(digest);
             return {{"removed", digest}};
         }
         throw std::runtime_error("unknown command: " + cmd);
@@ -731,7 +848,13 @@ private:
         std::vector<lt::alert*> alerts;
         session_->pop_alerts(&alerts);
         for (lt::alert* a : alerts) {
-            if (auto* pf = lt::alert_cast<lt::piece_finished_alert>(a)) {
+            if (auto* su = lt::alert_cast<lt::state_update_alert>(a)) {
+                auto now = Clock::now();
+                for (auto& st : su->status) {
+                    std::string d = hash_hex(st.info_hashes);
+                    if (jobs_.count(d) || probes_.count(d)) status_cache_[d] = {st, now};
+                }
+            } else if (auto* pf = lt::alert_cast<lt::piece_finished_alert>(a)) {
                 pending_pieces_[hash_hex(pf->handle.info_hashes())].push_back(static_cast<int>(pf->piece_index));
             } else if (auto* mr = lt::alert_cast<lt::metadata_received_alert>(a)) {
                 std::string d = hash_hex(mr->handle.info_hashes());
@@ -764,23 +887,24 @@ private:
     void check_probes(Clock::time_point now) {
         std::vector<std::string> done;
         for (auto& [d, probe] : probes_) {
-            auto st = probe.handle.status();
+            auto st = status_of(d, probe.handle);
             if (st.has_metadata || st.errc || now >= probe.until) done.push_back(d);
         }
         for (const auto& d : done) finish_probe(d);
-        for (auto& [_, job] : jobs_) if (!job.configured && job.handle.status().has_metadata) try_configure(job, false);
+        for (auto& [d, job] : jobs_) if (!job.configured && !job.rejected && status_of(d, job.handle).has_metadata) try_configure(job, false);
         apply_focus();
     }
 
     void emit_stats_if_active() {
         if (jobs_.empty()) return;
         json list = json::array();
-        for (auto& [_, job] : jobs_) list.push_back(build_status_json(job, false));
+        for (auto& [_, job] : jobs_) list.push_back(build_cached_status_json(job));
         broadcast_event({{"event", "stats"}, {"torrents", list}});
     }
 
     void apply_focus() {
         for (auto& [d, job] : jobs_) {
+            if (job.rejected) continue;
             int wanted = (!focus_.empty() && !focus_.count(d)) ? bg_limit_bps_ : 0;
             if (!job.last_download_limit || *job.last_download_limit != wanted) {
                 job.handle.set_download_limit(wanted > 0 ? wanted : -1);
@@ -808,7 +932,7 @@ private:
 
     void save_all_resume_data() {
         for (auto& [d, job] : jobs_) {
-            if (!resume_pending_.count(d) && job.handle.status().has_metadata) {
+            if (!job.rejected && !resume_pending_.count(d) && status_of(d, job.handle).has_metadata) {
                 job.handle.save_resume_data(lt::torrent_handle::save_info_dict);
                 resume_pending_.insert(d);
             }
@@ -838,6 +962,7 @@ private:
     std::unordered_map<std::string, Clock::time_point> probe_cooldowns_;
     std::unordered_set<std::string> focus_, resume_pending_;
     std::unordered_map<std::string, std::vector<int>> pending_pieces_;
+    std::unordered_map<std::string, CachedStatus> status_cache_;
 };
 
 }  // namespace
