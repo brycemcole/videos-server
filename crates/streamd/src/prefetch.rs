@@ -1,10 +1,12 @@
 use crate::coordinator::Coordinator;
 use crate::db::{now_ms, MediaRecord};
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const PLAN_INTERVAL: Duration = Duration::from_secs(300);
@@ -18,29 +20,34 @@ fn incomplete(state: &str) -> bool {
 }
 
 impl Coordinator {
-    pub fn spawn_prefetch_tasks(&self) {
+    pub fn spawn_prefetch_tasks(&self, shutdown: CancellationToken) {
         let coord = self.clone();
+        let stop = shutdown.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tick.tick().await;
-                coord.media.restore_fallback_vod();
-                coord.sync_restored_vod_records();
-                coord.reattach_all().await;
-            }
+            stop.run_until_cancelled(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                loop {
+                    tick.tick().await;
+                    coord.media.restore_fallback_vod();
+                    coord.sync_restored_vod_records();
+                    coord.reattach_all().await;
+                }
+            }).await;
         });
         if !self.config.prefetch_enabled { return; }
         let coord = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            loop {
-                if coord.config.is_current_release() { coord.plan_prefetch().await; }
-                tokio::select! {
-                    _ = tokio::time::sleep(PLAN_INTERVAL) => {}
-                    _ = coord.replan.notified() => tokio::time::sleep(REPLAN_DEBOUNCE).await,
+            shutdown.run_until_cancelled(async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                loop {
+                    if coord.config.is_current_release() { coord.plan_prefetch().await; }
+                    tokio::select! {
+                        _ = tokio::time::sleep(PLAN_INTERVAL) => {}
+                        _ = coord.replan.notified() => tokio::time::sleep(REPLAN_DEBOUNCE).await,
+                    }
                 }
-            }
+            }).await;
         });
     }
 
@@ -169,11 +176,10 @@ impl Coordinator {
         }
         let mut recent: Vec<_> = latest.iter().collect();
         recent.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-        let mut upcoming = Vec::new();
-        for (show, (mt, at)) in recent.into_iter().take(20) {
-            let desc = self.describe_title(mt, show, None, None).await;
-            if let Some(next) = next_target(&desc) { upcoming.push((next, *at)); }
-        }
+        let owned: Vec<(String, String, i64)> = recent.into_iter().take(20).map(|(show, (mt, at))| (show.clone(), mt.clone(), *at)).collect();
+        let upcoming: Vec<_> = stream::iter(owned)
+            .map(|(show, mt, at)| async move { next_target(&self.describe_title(&mt, &show, None, None).await).map(|n| (n, at)) })
+            .buffered(4).collect::<Vec<_>>().await.into_iter().flatten().collect();
         for ((mt, id), _) in upcoming.iter().filter(|(_, at)| now - at < CONTINUE_RECENT_MS).take(4) {
             self.stage(mt, id, 0.9).await;
         }
@@ -190,22 +196,20 @@ impl Coordinator {
         let mut shows = self.db.list_mylist_for_prefetch();
         shows.sort_by_key(|it| std::cmp::Reverse(latest.get(&it.id).map_or(it.added_at, |l| l.1)));
 
-        let mut plans: Vec<(String, Vec<(String, String)>)> = Vec::new();
-        for item in &shows {
-            let desc = self.describe_title(&item.media_type, &item.id, None, None).await;
-            let Some(first) = next_target(&desc) else {
-                if desc.get("completed").and_then(Value::as_bool) == Some(true) {
-                    plans.push((item.id.clone(), vec![]));
+        let plans: Vec<(String, Vec<(String, String)>)> = stream::iter(shows.iter().cloned())
+            .map(|item| async move {
+                let desc = self.describe_title(&item.media_type, &item.id, None, None).await;
+                let Some(first) = next_target(&desc) else {
+                    return (desc.get("completed").and_then(Value::as_bool) == Some(true)).then(|| (item.id.clone(), vec![]));
+                };
+                let mut targets = vec![first];
+                while item.media_type == "series" && targets.len() < self.config.mylist_ahead {
+                    let Some(next) = self.cinemeta.next_episode(&targets.last().unwrap().1).await else { break };
+                    targets.push(("series".into(), next));
                 }
-                continue;
-            };
-            let mut targets = vec![first];
-            while item.media_type == "series" && targets.len() < self.config.mylist_ahead {
-                let Some(next) = self.cinemeta.next_episode(&targets.last().unwrap().1).await else { break };
-                targets.push(("series".into(), next));
-            }
-            plans.push((item.id.clone(), targets));
-        }
+                Some((item.id.clone(), targets))
+            })
+            .buffered(4).collect::<Vec<_>>().await.into_iter().flatten().collect();
 
         let mut keep = HashSet::new();
         for rank in 0..self.config.mylist_ahead {

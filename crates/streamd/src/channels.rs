@@ -3,6 +3,7 @@ use crate::db::{now_ms, Db};
 use chrono::{Datelike, Offset, TimeZone, Utc};
 use chrono_tz::Tz;
 use dashmap::DashMap;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -165,8 +166,11 @@ impl Channels {
             if now - hit.1 < LINEUP_TTL_MS { return Some(hit.0.clone()); }
         }
         let (mut groups, mut complete) = (Vec::new(), true);
-        for item in &def.items {
-            let g = self.expand_item(item).await;
+        // Cold lineups need one Cinemeta lookup per item; fetch a few at a time and keep definition order.
+        let mut pending = Vec::with_capacity(def.items.len());
+        for item in &def.items { pending.push(self.expand_item(item)); }
+        let expanded: Vec<Vec<LineupSlot>> = futures_util::stream::iter(pending).buffered(EXPAND_CONCURRENCY).collect().await;
+        for g in expanded {
             if g.is_empty() { complete = false; } else { groups.push(g); }
         }
         let poster = groups.first()?.first()?.poster.clone();
@@ -293,6 +297,8 @@ impl Channels {
         out
     }
 }
+
+const EXPAND_CONCURRENCY: usize = 6;
 
 fn parse_minutes(runtime: Option<&str>, fallback: i64) -> i64 {
     runtime.and_then(|s| s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())

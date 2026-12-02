@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaRecord {
@@ -100,8 +100,21 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Runs blocking SQLite or filesystem work without stalling a Tokio worker.
+/// Falls back to running inline on current-thread runtimes and outside a runtime.
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn query_vec<T, P: Params>(db: &Mutex<Connection>, sql: &str, p: P, f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>) -> Vec<T> {
-    let c = db.lock().unwrap();
+    let c = lock(db);
     let Ok(mut stmt) = c.prepare(sql) else { return vec![] };
     stmt.query_map(p, f).ok().map(|it| it.flatten().collect()).unwrap_or_default()
 }
@@ -157,17 +170,17 @@ impl Db {
             None => conn.clone(),
         };
         {
-            let m = media.lock().unwrap();
+            let m = lock(&media);
             m.execute_batch(MEDIA_SCHEMA)?;
             let has_col: bool = m.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('media_items') WHERE name='episode_title_verified')", [], |r| r.get(0))?;
             if !has_col { m.execute("ALTER TABLE media_items ADD COLUMN episode_title_verified INTEGER NOT NULL DEFAULT 0", [])?; }
         }
-        conn.lock().unwrap().execute_batch(STATE_SCHEMA)?;
+        lock(&conn).execute_batch(STATE_SCHEMA)?;
         Ok(Self { conn, media })
     }
 
     pub fn upsert_media(&self, r: &MediaRecord) -> Result<()> {
-        self.media.lock().unwrap().execute(
+        blocking(|| lock(&self.media).execute(
             "INSERT INTO media_items (
                 id, media_type, imdb_id, info_hash, file_index, filename, provider, seeders, resolution,
                 source_path, mp4_path, srt_path, vod_ready, source_dropped, state, reason, bytes, total_bytes,
@@ -191,12 +204,12 @@ impl Db {
                 r.staged_at, r.ready_at, r.last_touched_at, r.watched_at, r.evict_at, r.error, r.error_at,
                 r.episode_title_verified
             ],
-        )?;
+        ))?;
         Ok(())
     }
 
     pub fn delete_media(&self, id: &str) -> Result<()> {
-        self.media.lock().unwrap().execute("DELETE FROM media_items WHERE id = ?1", params![id])?;
+        blocking(|| lock(&self.media).execute("DELETE FROM media_items WHERE id = ?1", params![id]))?;
         Ok(())
     }
 
@@ -219,44 +232,48 @@ impl Db {
     }
 
     pub fn set_source_failure(&self, info_hash: &str, until_ms: i64, reason: &str) {
-        let _ = self.media.lock().unwrap().execute(
+        let _ = lock(&self.media).execute(
             "INSERT OR REPLACE INTO source_failures (info_hash, until_ms, reason) VALUES (?1, ?2, ?3)",
             params![info_hash, until_ms, reason],
         );
     }
 
     pub fn list_active_failures(&self, now: i64) -> Vec<(String, i64, String)> {
-        let _ = self.media.lock().unwrap().execute("DELETE FROM source_failures WHERE until_ms <= ?1", params![now]);
+        let _ = lock(&self.media).execute("DELETE FROM source_failures WHERE until_ms <= ?1", params![now]);
         query_vec(&self.media, "SELECT info_hash, until_ms, reason FROM source_failures", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     }
 
     pub fn get_search_cache(&self, key: &str, now: i64) -> Option<(String, bool)> {
-        self.conn.lock().unwrap()
+        lock(&self.conn)
             .query_row("SELECT payload_json, expires_at FROM search_cache WHERE cache_key = ?1", params![key], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? > now)))
             .optional().ok().flatten()
     }
 
     pub fn put_search_cache(&self, key: &str, payload: &str, now: i64, ttl_ms: i64) {
-        let c = self.conn.lock().unwrap();
+        blocking(|| {
+        let c = lock(&self.conn);
         let _ = c.execute("INSERT OR REPLACE INTO search_cache VALUES (?1,?2,?3,?4)", params![key, payload, now, now + ttl_ms]);
         let _ = c.execute("DELETE FROM search_cache WHERE cache_key NOT IN (SELECT cache_key FROM search_cache ORDER BY fetched_at DESC LIMIT 2000)", []);
+        })
     }
 
     pub fn get_cinemeta(&self, key: &str) -> Option<(String, i64)> {
-        self.conn.lock().unwrap()
+        lock(&self.conn)
             .query_row("SELECT payload_json, fetched_at FROM cinemeta_cache WHERE cache_key = ?1", params![key], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional().ok().flatten()
     }
 
     pub fn put_cinemeta(&self, key: &str, payload: &str, fetched_at: i64) {
-        let c = self.conn.lock().unwrap();
+        blocking(|| {
+        let c = lock(&self.conn);
         let _ = c.execute("INSERT OR REPLACE INTO cinemeta_cache VALUES (?1,?2,?3)", params![key, payload, fetched_at]);
         let _ = c.execute("DELETE FROM cinemeta_cache WHERE cache_key NOT IN (SELECT cache_key FROM cinemeta_cache ORDER BY fetched_at DESC LIMIT 1000)", []);
+        })
     }
 
     pub fn record_history(&self, media_type: &str, id: &str, name: Option<&str>, provider: Option<&str>) {
         let now = now_ms();
-        let c = self.conn.lock().unwrap();
+        let c = lock(&self.conn);
         let ex: Option<(Option<String>, String, i64, i64)> = c
             .query_row("SELECT name, providers_json, opens, first_at FROM history WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional().ok().flatten();
@@ -277,21 +294,21 @@ impl Db {
     }
 
     pub fn known_torrents(&self, imdb_id: &str) -> Vec<(String, String, Option<i32>)> {
-        query_vec(&self.conn, "SELECT DISTINCT lower(info_hash), provider, resolution FROM media_items WHERE imdb_id = ?1 AND info_hash != ''", params![imdb_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        query_vec(&self.media, "SELECT DISTINCT lower(info_hash), provider, resolution FROM media_items WHERE imdb_id = ?1 AND info_hash != ''", params![imdb_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     }
 
     pub fn provider_affinity(&self, imdb_id: &str) -> Vec<String> {
-        self.conn.lock().unwrap()
+        lock(&self.conn)
             .query_row("SELECT providers_json FROM history WHERE (id = ?1 OR id LIKE ?2) AND providers_json != '[]' ORDER BY last_at DESC LIMIT 1", params![imdb_id, format!("{imdb_id}:%")], |r| r.get::<_, String>(0))
             .optional().ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
     pub fn has_mylist(&self, show_id: &str) -> bool {
-        self.conn.lock().unwrap().query_row("SELECT 1 FROM mylist_items WHERE id = ?1", params![show_id], |_| Ok(true)).optional().ok().flatten().unwrap_or(false)
+        lock(&self.conn).query_row("SELECT 1 FROM mylist_items WHERE id = ?1", params![show_id], |_| Ok(true)).optional().ok().flatten().unwrap_or(false)
     }
 
     pub fn replace_app_mylist(&self, revision: i64, items: &[MyListItem]) -> Result<bool> {
-        let writes = self.conn.lock().unwrap().execute(
+        let writes = lock(&self.conn).execute(
             "INSERT INTO app_mylist_snapshot(id, revision, items) VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, items = excluded.items
              WHERE excluded.revision >= app_mylist_snapshot.revision
@@ -302,7 +319,7 @@ impl Db {
     }
 
     pub fn list_mylist_for_prefetch(&self) -> Vec<MyListItem> {
-        self.conn.lock().unwrap()
+        lock(&self.conn)
             .query_row("SELECT items FROM app_mylist_snapshot WHERE id = 1", [], |r| r.get::<_, String>(0))
             .optional().ok().flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -324,7 +341,7 @@ impl Db {
     }
 
     pub fn insert_incident(&self, r: &IncidentRecord) -> Result<()> {
-        let c = self.conn.lock().unwrap();
+        let c = lock(&self.conn);
         c.execute(
             "INSERT OR REPLACE INTO incidents VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![r.id, r.fingerprint, r.source, r.diagnostic_id, r.code, r.message, r.media_type, r.media_id, r.platform, r.payload_json, r.status, r.created_at, r.dispatched_at, r.resolved_at],
@@ -334,6 +351,50 @@ impl Db {
     }
 
     pub fn resolve_incident(&self, id: &str, now: i64) -> bool {
-        self.conn.lock().unwrap().execute("UPDATE incidents SET status='resolved', resolved_at=?2 WHERE id=?1", params![id, now]).is_ok_and(|n| n > 0)
+        lock(&self.conn).execute("UPDATE incidents SET status='resolved', resolved_at=?2 WHERE id=?1", params![id, now]).is_ok_and(|n| n > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("streamd-db-{tag}-{}-{}", std::process::id(), now_ms()))
+    }
+
+    fn rec(id: &str, imdb: &str, hash: &str) -> MediaRecord {
+        MediaRecord { id: id.into(), media_type: "movie".into(), imdb_id: imdb.into(), info_hash: hash.into(), provider: "P".into(), resolution: Some(1080), state: "complete".into(), staged_at: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn known_torrents_reads_the_media_database() {
+        let (state, media) = (temp("state"), temp("media"));
+        let db = Db::open(&state, Some(&media)).unwrap();
+        db.upsert_media(&rec("movie:tt1", "tt1", "ABCDEF")).unwrap();
+        db.upsert_media(&rec("movie:tt2", "tt2", "123456")).unwrap();
+        assert_eq!(db.known_torrents("tt1"), vec![("abcdef".to_string(), "P".to_string(), Some(1080))]);
+        assert!(db.known_torrents("tt3").is_empty());
+        let _ = (std::fs::remove_dir_all(state), std::fs::remove_dir_all(media));
+    }
+
+    #[test]
+    fn known_torrents_works_with_a_single_shared_database() {
+        let dir = temp("single");
+        let db = Db::open(&dir, None).unwrap();
+        db.upsert_media(&rec("movie:tt1", "tt1", "aa")).unwrap();
+        assert_eq!(db.known_torrents("tt1").len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn poisoned_connection_lock_does_not_panic() {
+        let dir = temp("poison");
+        let db = Db::open(&dir, None).unwrap();
+        let conn = db.conn.clone();
+        let _ = std::thread::spawn(move || { let _g = conn.lock().unwrap(); panic!("poison"); }).join();
+        db.upsert_media(&rec("movie:tt1", "tt1", "aa")).unwrap();
+        assert_eq!(db.list_media().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

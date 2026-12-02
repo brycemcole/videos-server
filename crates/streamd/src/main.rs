@@ -36,7 +36,8 @@ async fn main() -> Result<()> {
 
     let media_state_dir = std::env::var_os("MEDIA_STATE_DIR").map(std::path::PathBuf::from);
     let db = db::Db::open(&config.state_dir, media_state_dir.as_deref())?;
-    let torrent = torrent_client::TorrentClient::new(config.torrentd_sock.clone());
+    let shutdown = CancellationToken::new();
+    let torrent = torrent_client::TorrentClient::new(config.torrentd_sock.clone(), shutdown.clone());
     let cinemeta = cinemeta::CinemetaClient::new(config.cinemeta_url.clone(), db.clone());
     let providers = providers::ProviderAggregator::new(config.clone(), db.clone(), cinemeta.clone());
     let channels = channels::Channels::load(&config.channels_file, &config.channels_tz, cinemeta.clone(), db.clone());
@@ -46,11 +47,10 @@ async fn main() -> Result<()> {
     let incidents = incidents::IncidentManager::new(db.clone(), config.incident_webhook_url.clone(), config.alert_ntfy_url.clone());
 
     let coord = coordinator::Coordinator::new(config.clone(), db, torrent, providers, cinemeta, channels, media, events, incidents);
-    coord.spawn_background_tasks();
-    coord.spawn_prefetch_tasks();
+    coord.spawn_background_tasks(shutdown.clone());
+    coord.spawn_prefetch_tasks(shutdown.clone());
 
     let playback_gate = deployment::PlaybackGate::new();
-    let shutdown = CancellationToken::new();
     let mut handles = Vec::new();
 
     if std::env::var_os("DEPLOY_PENDING_FILE").is_some() {
@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
             let addr: SocketAddr = addr_str.parse()?;
             let listener = TcpListener::bind(addr).await?;
             info!("{label} listener ready on http://{addr} (base {log_base})");
-            Ok::<_, anyhow::Error>(serve(listener, app, shutdown))
+            Ok::<_, anyhow::Error>(serve_tcp(listener, app, shutdown))
         }
     };
 
@@ -102,6 +102,7 @@ async fn main() -> Result<()> {
     let _ = tokio::time::timeout(Duration::from_secs(8), async {
         for h in handles { let _ = h.await; }
     }).await;
+    coord.media.shutdown(Duration::from_secs(3)).await;
     Ok(())
 }
 
@@ -109,6 +110,15 @@ fn serve<L: axum::serve::Listener>(listener: L, app: axum::Router, shutdown: Can
 where L::Addr: std::fmt::Debug {
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(shutdown.cancelled_owned()).await {
+            warn!(%error, "HTTP listener stopped");
+        }
+    })
+}
+
+fn serve_tcp(listener: TcpListener, app: axum::Router, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(error) = axum::serve(listener, svc).with_graceful_shutdown(shutdown.cancelled_owned()).await {
             warn!(%error, "HTTP listener stopped");
         }
     })

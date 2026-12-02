@@ -66,7 +66,7 @@ vpn_args='--restart unless-stopped \
 if [[ $mode != --activate ]]; then
   cd "$source_dir"; mkdir -p out
   release=$(python3 -c 'import secrets; print(secrets.token_hex(6))')
-  vpn_hash=$({ find torrentd Dockerfile.vpn scripts/vpn-entrypoint.sh -type f ! -name .DS_Store -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; printf '%s\n' "$vpn_args"; } | sha256sum | cut -c1-16)
+  vpn_hash=$({ find torrentd Dockerfile.vpn scripts/vpn-entrypoint.sh scripts/torrentd-worker.sh -type f ! -name .DS_Store -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; printf '%s\n' "$vpn_args"; } | sha256sum | cut -c1-16)
   torrent_image=$(docker inspect -f '{{.Image}}' videos-vpn)
   image_hash=$(docker inspect -f '{{index .Config.Labels "videos.src"}}' videos-vpn)
   if [[ $image_hash != "$vpn_hash" || $force_torrent == 1 ]]; then
@@ -90,8 +90,7 @@ if [[ $mode != --activate ]]; then
       cd /work && CARGO_TARGET_DIR=/work/target cargo build --quiet --locked --release --bin streamd
       cp /work/target/release/streamd /out/streamd'
   stream_image=$(docker build -q --network host -f Dockerfile.streamd -t videos-streamd:next .)
-  edge_image=
-  docker inspect videos-edge >/dev/null 2>&1 || edge_image=$(docker build -q -f Dockerfile.edge -t videos-edge:next .)
+  edge_image=$(docker build -q -f Dockerfile.edge -t videos-edge:next .)
   snapshot=$deploy_dir/source/$release; mkdir -p "$snapshot"
   cp -a Cargo.toml Cargo.lock Dockerfile.edge Dockerfile.streamd Dockerfile.vpn config crates edge scripts torrentd "$snapshot"
   jq -n --arg release "$release" --arg stream "$stream_image" --arg torrent "$torrent_image" --arg edge "$edge_image" \
@@ -125,11 +124,14 @@ docker inspect -f '{{json .NetworkSettings.Networks}}' "$legacy_id" | jq -e --ar
 if [[ $(docker inspect -f '{{.State.Status}}' videos-edge 2>/dev/null || true) == created ]] && ! docker inspect videos-ingress >/dev/null 2>&1; then
   docker rm videos-edge >/dev/null
 fi
-if ! docker inspect videos-edge >/dev/null 2>&1; then
-  [[ -n $edge_image ]] || fail 'The ingress image is missing. Stage a new release.'
+run_edge() {
   docker run -d --name videos-edge --restart unless-stopped --network "$network" --ip "$edge_ip" --read-only --cap-drop ALL \
     --security-opt no-new-privileges --memory 192m -e VIDEOS_ROUTE_FILE=/routing/routes.json -v "$route_dir:/routing:ro,z" \
-    -p 127.0.0.1:17477:7477 -p 127.0.0.1:17478:7478 -p 127.0.0.1:17480:7480 "$edge_image" >/dev/null
+    -p 127.0.0.1:17477:7477 -p 127.0.0.1:17478:7478 -p 127.0.0.1:17480:7480 "$1" >/dev/null
+}
+if ! docker inspect videos-edge >/dev/null 2>&1; then
+  [[ -n $edge_image ]] || fail 'The ingress image is missing. Stage a new release.'
+  run_edge "$edge_image"
 elif ! running videos-edge; then
   docker start videos-edge >/dev/null
 fi
@@ -142,10 +144,35 @@ away_health() {
 }
 
 active=$(jq -er '.active' "$route_file")
-for (( attempt=0; attempt<15; attempt++ )); do header_matches 127.0.0.1:17477 "$active" 2>/dev/null && break; sleep 1; done
-header_matches 127.0.0.1:17477 "$active" || fail 'LAN ingress is unavailable.'
-header_matches 127.0.0.1:17480 "$active" || fail 'Tailscale ingress is unavailable.'
-away_health 127.0.0.1:17478 "$active" || fail 'Away ingress is unavailable.'
+edge_is_healthy() {
+  local expected=$1 attempt
+  for (( attempt=0; attempt<15; attempt++ )); do
+    if header_matches 127.0.0.1:17477 "$expected" 2>/dev/null &&
+      header_matches 127.0.0.1:17480 "$expected" 2>/dev/null &&
+      away_health 127.0.0.1:17478 "$expected" 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+old_edge_image=$(docker inspect -f '{{.Image}}' videos-edge)
+if [[ -n $edge_image && $old_edge_image != "$edge_image" ]]; then
+  # The ingress rules retain their fixed IP. Recreate only the edge, not the playback workers,
+  # and restore the old image and ports if the candidate cannot route the current release.
+  log 'Switching ingress image; connections may briefly retry.'
+  docker stop -t 12 videos-edge >/dev/null
+  if ! docker rm videos-edge >/dev/null; then
+    docker start videos-edge >/dev/null || true
+    fail 'Could not replace ingress; existing container retained.'
+  fi
+  if ! run_edge "$edge_image" || ! edge_is_healthy "$active"; then
+    docker rm -f videos-edge >/dev/null 2>&1 || true
+    if run_edge "$old_edge_image" && edge_is_healthy "$active"; then
+      fail 'New ingress failed health checks; restored the previous image.'
+    fi
+    fail "Ingress recovery failed; previous image retained: $old_edge_image"
+  fi
+fi
+edge_is_healthy "$active" || fail 'LAN, Tailscale or Away ingress health check failed.'
 
 if ! running videos-ingress; then
   cat > "$route_dir/ingress.nft" <<NFT
@@ -189,7 +216,7 @@ fi
 if [[ $active == "$release" ]]; then rm -f "$release_file"; exit 0; fi
 
 release_root=$deploy_dir/releases/$release; stream_name=videos-streamd-$release; torrent_name=videos-torrentd-$release
-pending=$release_root/runtime/pending; mkdir -p "$release_root"/{runtime,cache,media}
+pending=$release_root/runtime/pending; mkdir -p "$release_root"/{runtime,cache,media}; chmod 700 "$release_root/runtime"
 retained() { jq -e --arg release "$release" '.releases | has($release)' "$route_file" >/dev/null; }
 if retained; then fail "Release $release has already served clients. Stage a new release to retry."; fi
 
@@ -212,8 +239,8 @@ touch "$pending"
 
 docker run -d --name "$torrent_name" --restart unless-stopped --network "container:$vpn_id" --security-opt no-new-privileges \
   --cap-drop ALL --user 1000:1000 --memory=768m --cpus=2 --env-file "$HOME/stremio-mini/config/env" \
-  -e TORRENT_LISTEN_PORT=0 -e CACHE_MIN_FREE_GB=40 -v "$release_root/runtime:/run/videos:z" -v "$release_root/cache:/home/bryce/cache:z" \
-  --entrypoint /sbin/tini "$torrent_image" -- /usr/local/bin/torrentd /home/bryce/cache /run/videos/torrentd.sock >/dev/null
+  -e TORRENT_WORKER_ID="$release" -e CACHE_MIN_FREE_GB=40 -v "$release_root/runtime:/run/videos:z" -v "$release_root/cache:/home/bryce/cache:z" \
+  --entrypoint /sbin/tini "$torrent_image" -- /bin/sh /usr/local/bin/torrentd-worker.sh /home/bryce/cache /run/videos/torrentd.sock >/dev/null
 
 library=/srv/wd-passport/stremio-cache
 if [[ -d $library ]]; then library_args=(-e FALLBACK_CACHE_DIR=/home/bryce/stremio-cache -v "$library:/home/bryce/stremio-cache:ro")
@@ -224,7 +251,7 @@ docker run -d --name "$stream_name" --restart unless-stopped --network "$network
   --env-file "$HOME/stremio-mini/config/env" -e STREAMD_RELEASE="$release" -e RELEASE_ROUTING_FILE=/routing/routes.json \
   -e STATE_DIR=/state -e MEDIA_STATE_DIR=/media-state -e LIVE_DIR=/tmp/live -e TORRENTD_SOCK=/run/videos/torrentd.sock \
   -e DEPLOY_PENDING_FILE=/run/videos/pending -e POLICY_FILE=/app/config/policy.toml -e CHANNELS_FILE=/app/config/channels.json \
-  -e INCIDENT_WEBHOOK_URL=http://host.docker.internal:7479/dispatch -e CACHE_DIR=/home/bryce/cache \
+  -e CACHE_DIR=/home/bryce/cache \
   -e CACHE_MIN_FREE_GB=40 -e CACHE_MAX_GB=40 "${library_args[@]}" \
   -v "$route_dir:/routing:ro,z" -v "$release_root/runtime:/run/videos:z" -v "$release_root/media:/media-state:z" \
   -v "$HOME/videos-state:/state:z" -v "$release_root/cache:/home/bryce/cache:z" -v "$HOME/media:/home/bryce/media:ro,z" "$stream_image" >/dev/null
@@ -240,15 +267,15 @@ for endpoint in api/continue api/mylist api/channels; do
   curl -fsS --max-time 25 "http://$candidate_ip:7477/$endpoint" | jq -e 'type == "object" or type == "array"' >/dev/null || fail "Candidate failed /$endpoint."
 done
 curl -fsS --max-time 4 "http://$candidate_ip:7480/healthz" | jq -e '.ok' >/dev/null
-docker exec "$stream_name" sh -ec 'curl -fs --max-time 4 "http://127.0.0.1:${PUBLIC_PORT:-7478}/${PUBLIC_TOKEN}/healthz"' | jq -e '.ok' >/dev/null || fail 'Candidate failed authenticated Away health.'
+docker exec "$stream_name" sh -ec 'printf "url = \"http://127.0.0.1:%s/%s/healthz\"\n" "${PUBLIC_PORT:-7478}" "$PUBLIC_TOKEN" | curl -fs --max-time 4 --config -' | jq -e '.ok' >/dev/null || fail 'Candidate failed authenticated Away health.'
 
 rm "$pending"
 jq_update "$route_file" --arg release "$release" --arg host "$stream_name" '.releases[$release] = {host:$host} | .active = $release'
 
-if ! header_matches "$lan" "$release" || ! header_matches "$tailnet" "$release" || ! away_health 127.0.0.1:7478 "$release"; then
+if ! edge_is_healthy "$release" || ! header_matches "$lan" "$release" || ! header_matches "$tailnet" "$release" || ! away_health 127.0.0.1:7478 "$release"; then
   jq_update "$route_file" --arg old "$active" '.active = $old'
   fail "New requests returned to $active. Both releases remain available for playback."
 fi
 log "Activated release $release. Existing playback releases remain online."
 rm -f "$release_file"
-retire_idle_releases
+# Keep the preceding release available for explicit rollback/retirement.

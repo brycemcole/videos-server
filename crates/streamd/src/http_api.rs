@@ -1,17 +1,17 @@
 use crate::coordinator::{Coordinator, SourcePreferences};
-use crate::db::{now_ms, MyListItem};
+use crate::db::{blocking, now_ms, MyListItem};
 use crate::deployment::{hold_response, protect_playback, PlaybackGate};
 use crate::incidents::ClientIncidentInput;
 use crate::relay::{Relay, RelaySource};
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use futures_util::{future::join_all, stream::Stream};
+use futures_util::{future::join_all, stream::Stream, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -106,13 +106,8 @@ pub fn build_public_router(ctx: ListenerContext, token: String) -> Router {
     })
 }
 
-fn json_cors(val: Value, status: StatusCode) -> Response {
-    let body = val.to_string();
-    Response::builder().status(status)
-        .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
-        .header("content-length", body.len())
-        .body(Body::from(body)).unwrap()
+fn json_status(val: Value, status: StatusCode) -> Response {
+    (status, Json(val)).into_response()
 }
 
 fn bad_req(msg: &str) -> Response {
@@ -134,7 +129,7 @@ async fn healthz(State(ctx): State<ListenerContext>) -> Response {
     let free = ctx.coord.refresh_free_bytes();
     let ping = ctx.coord.torrent.ping().await.ok();
     let engine_ok = !ctx.coord.config.prefetch_enabled || ping.is_some();
-    json_cors(json!({
+    json_status(json!({
         "ok": engine_ok, "aria2": engine_ok, "engine": "torrentd-cpp",
         "freeBytes": free, "storageLow": free < ctx.coord.config.policy.min_free_bytes,
         "torrentd": ping,
@@ -158,7 +153,7 @@ async fn status_json(State(ctx): State<ListenerContext>) -> Response {
         })
     }).collect();
     items.sort_by(|a, b| b["stagedAt"].as_i64().cmp(&a["stagedAt"].as_i64()));
-    json_cors(json!({
+    json_status(json!({
         "enabled": ctx.coord.config.prefetch_enabled, "engine": "streamd-rust + torrentd-cpp",
         "cacheDir": ctx.coord.config.cache_dir, "usedBytes": used, "diskBytes": used,
         "freeBytes": free, "maxBytes": ctx.coord.config.policy.max_bytes, "torrentd": ping,
@@ -184,10 +179,10 @@ async fn sse_events(State(ctx): State<ListenerContext>) -> Sse<impl Stream<Item 
 }
 
 async fn get_mylist(State(ctx): State<ListenerContext>) -> Response {
-    let mut items = Vec::new();
-    for it in ctx.coord.db.list_mylist() {
-        items.push(ctx.coord.describe_title(&it.media_type, &it.id, Some(&it.name), it.poster.as_deref()).await);
-    }
+    let coord = &ctx.coord;
+    let items: Vec<Value> = futures_util::stream::iter(coord.db.list_mylist())
+        .map(|it| async move { coord.describe_title(&it.media_type, &it.id, Some(&it.name), it.poster.as_deref()).await })
+        .buffered(4).collect().await;
     Json(json!({ "items": items })).into_response()
 }
 
@@ -226,11 +221,14 @@ async fn get_continue(State(ctx): State<ListenerContext>) -> Response {
     }
     let mut recent: Vec<_> = latest.into_values().collect();
     recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let coord = &ctx.coord;
+    let rows: Vec<(Value, i64)> = futures_util::stream::iter(recent.into_iter().take(20))
+        .map(|entry| async move { (coord.describe_title(&entry.media_type, &entry.show_id, None, None).await, entry.updated_at) })
+        .buffered(4).collect().await;
     let mut items = Vec::new();
-    for entry in recent.into_iter().take(20) {
-        let mut row = ctx.coord.describe_title(&entry.media_type, &entry.show_id, None, None).await;
+    for (mut row, updated_at) in rows {
         if let Some(obj) = row.as_object_mut().filter(|o| o.get("next").is_some_and(|v| !v.is_null())) {
-            obj.insert("updatedAt".into(), json!(entry.updated_at));
+            obj.insert("updatedAt".into(), json!(updated_at));
             items.push(row);
         }
     }
@@ -339,7 +337,10 @@ async fn post_watched(State(ctx): State<ListenerContext>, Json(body): Json<Value
 }
 
 async fn post_incident(State(ctx): State<ListenerContext>, Json(input): Json<ClientIncidentInput>) -> Response {
-    let rec = input.media_type.as_deref().zip(input.media_id.as_deref()).and_then(|(mt, mid)| ctx.coord.get_record(mt, mid));
+    let (device, logs) = (input.device.as_deref().map(|d| crate::incidents::clean_text(d, 128)), crate::incidents::clean_client_logs(input.logs.as_deref()));
+    let input = ClientIncidentInput { device, logs, ..input };
+    let rec = input.media_type.as_deref().zip(input.media_id.as_deref())
+        .filter(|(mt, mid)| ID_RE.is_match(mt) && ID_RE.is_match(mid)).and_then(|(mt, mid)| ctx.coord.get_record(mt, mid));
     let context = json!({
         "device": input.device, "clientLogs": input.logs, "mediaRecord": rec,
         "providerHealth": ctx.coord.providers.health_snapshot(),
@@ -353,7 +354,11 @@ async fn post_incident(State(ctx): State<ListenerContext>, Json(input): Json<Cli
     Json(res).into_response()
 }
 
-async fn post_resolve_incident(State(ctx): State<ListenerContext>, AxumPath(id): AxumPath<String>) -> Response {
+async fn post_resolve_incident(State(ctx): State<ListenerContext>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    if !ctx.coord.incidents.authorize(headers.get("authorization").and_then(|v| v.to_str().ok())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if crate::incidents::clean_id(&id, 80).is_none() { return StatusCode::BAD_REQUEST.into_response(); }
     Json(json!({ "ok": ctx.coord.incidents.resolve(&id) })).into_response()
 }
 
@@ -372,7 +377,29 @@ async fn serve_vod(
     if rest.contains("..") { return StatusCode::BAD_REQUEST.into_response(); }
     if let Some((mt, mid)) = owner.split_once(':') { ctx.coord.heartbeat(mt, mid); }
     let Some(file) = ctx.coord.media.vod_file(&owner, &rest) else { return StatusCode::NOT_FOUND.into_response(); };
+    // Segment names repeat when a package is rebuilt, so they are revalidated (ETag) rather than marked immutable.
+    if !(rest.ends_with(".m3u8") || rest.ends_with(".vtt")) {
+        if let Ok(meta) = tokio::fs::metadata(&file).await {
+            let etag = segment_etag(&meta);
+            let cache = ("cache-control", "private, no-cache");
+            if headers.get("if-none-match").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
+                return Response::builder().status(StatusCode::NOT_MODIFIED).header(cache.0, cache.1).header("etag", etag)
+                    .header("access-control-allow-origin", "*").body(Body::empty()).unwrap();
+            }
+            let mut resp = serve_static_range(method, &headers, &file, hls_mime(&rest), false).await;
+            if resp.status().is_success() {
+                resp.headers_mut().insert(cache.0, axum::http::HeaderValue::from_static(cache.1));
+                if let Ok(v) = axum::http::HeaderValue::from_str(&etag) { resp.headers_mut().insert("etag", v); }
+            }
+            return hold_response(resp, ReaderGuard::new(ctx.coord.clone(), owner));
+        }
+    }
     hold_response(serve_static_range(method, &headers, &file, hls_mime(&rest), true).await, ReaderGuard::new(ctx.coord.clone(), owner))
+}
+
+fn segment_etag(meta: &std::fs::Metadata) -> String {
+    let nanos = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    format!("\"{:x}-{:x}\"", meta.len(), nanos)
 }
 
 async fn serve_live(
@@ -387,8 +414,11 @@ async fn serve_live(
     };
     let reader = ReaderGuard::new(ctx.coord.clone(), owner.clone());
     if rest.ends_with(".m3u8") {
-        if !session.is_ready() { return retry_503("2"); }
-        let Some(body) = session.render_playlist(&rest) else { return StatusCode::NOT_FOUND.into_response(); };
+        let body = match blocking(|| session.is_ready().then(|| session.render_playlist(&rest))) {
+            None => return retry_503("2"),
+            Some(None) => return StatusCode::NOT_FOUND.into_response(),
+            Some(Some(body)) => body,
+        };
         let b = Response::builder().status(StatusCode::OK)
             .header("content-type", "application/vnd.apple.mpegurl").header("cache-control", "no-store")
             .header("access-control-allow-origin", "*").header("content-length", body.len());
@@ -399,10 +429,10 @@ async fn serve_live(
 }
 
 async fn serve_internal_source(
-    State(ctx): State<ListenerContext>, method: Method, headers: HeaderMap, AxumPath(b64): AxumPath<String>,
+    State(ctx): State<ListenerContext>, ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    method: Method, headers: HeaderMap, AxumPath(b64): AxumPath<String>,
 ) -> Response {
-    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !host.starts_with("127.0.0.1:") && !host.starts_with("[::1]:") { return StatusCode::NOT_FOUND.into_response(); }
+    if ctx.away || !peer.ip().is_loopback() { return StatusCode::NOT_FOUND.into_response(); }
     let Some(owner) = unb64_url(&b64) else { return StatusCode::NOT_FOUND.into_response(); };
     let Some(rec) = ctx.coord.items.get(&owner).map(|r| r.clone()) else { return StatusCode::NOT_FOUND.into_response(); };
     let Some(src) = rec.source_path.clone() else { return StatusCode::NOT_FOUND.into_response(); };

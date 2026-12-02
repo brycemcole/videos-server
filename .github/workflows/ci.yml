@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: cargo check --locked --all-targets
+      - run: cargo test --locked
+
+  go-edge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      # The edge is built from files (no go.mod), exactly as scripts/deploy.sh does.
+      - run: go vet edge/main.go edge/main_test.go
+      - run: go test -race -count=1 edge/main.go edge/main_test.go
+      - run: CGO_ENABLED=0 GOOS=linux go build -trimpath -o "$RUNNER_TEMP/videos-edge" ./edge/main.go
+
+  torrentd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config g++ \
+            libtorrent-rasterbar-dev nlohmann-json3-dev
+      - name: Build with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          cmake -S torrentd -B "$RUNNER_TEMP/torrentd-build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          cmake --build "$RUNNER_TEMP/torrentd-build"
+      # Only local, offline behaviour is exercised: the daemon must reject missing arguments without opening a session.
+      - name: Argument handling smoke test
+        run: |
+          set +e
+          "$RUNNER_TEMP/torrentd-build/torrentd"
+          status=$?
+          test "$status" -eq 2
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check shell scripts with their own dialects
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update && sudo apt-get install -y zsh; }
+          zsh -n scripts/deploy.sh
+          for script in scripts/*.sh; do
+            if [ "$script" != scripts/deploy.sh ]; then
+              bash -n "$script"
+              shellcheck --severity=error "$script"
+            fi
+          done
+      - run: python -m py_compile scripts/*.py
+      - run: python -m unittest scripts/test_seed_release_cache.py -v

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Default)]
@@ -173,16 +174,17 @@ impl Coordinator {
         if adopted > 0 { info!("indexed {adopted} restored VOD HLS package(s) for instant playback"); }
     }
 
-    pub fn spawn_background_tasks(&self) {
+    pub fn spawn_background_tasks(&self, shutdown: CancellationToken) {
         let (c0, c1, c2) = (self.clone(), self.clone(), self.clone());
+        let (s1, s2) = (shutdown.clone(), shutdown);
         tokio::spawn(async move {
             let avoided: Vec<String> = c0.items.iter()
                 .filter(|e| c0.config.policy.avoid_releases.get(e.imdb_id.split(':').next().unwrap_or(&e.imdb_id)).is_some_and(|re| re.is_match(&e.filename)))
                 .map(|e| e.id.clone()).collect();
             for key in avoided { c0.evict(&key, "release now avoided by policy").await; }
         });
-        tokio::spawn(async move { c1.torrent_event_loop().await; });
-        tokio::spawn(async move { c2.janitor_loop().await; });
+        tokio::spawn(async move { s1.run_until_cancelled(c1.torrent_event_loop()).await; });
+        tokio::spawn(async move { s2.run_until_cancelled(c2.janitor_loop()).await; });
     }
 
     pub fn refresh_free_bytes(&self) -> u64 {
@@ -400,7 +402,7 @@ impl Coordinator {
                     }));
                     if coord.config.policy.single_copy { coord.maybe_drop_source(&key).await; }
                 }
-                Err(e) if !e.to_string().contains("already in progress") => {
+                Err(e) if !e.to_string().contains("already in progress") && !e.to_string().contains("cancelled") => {
                     coord.incidents.note(format!("VOD HLS failed for {key}: {e}"));
                     coord.incidents.report("server", None, "HLS_PACKAGING_FAILED", &e.to_string(), Some(&rec.media_type), Some(mid), Some("server"),
                         json!({ "filename": rec.filename, "provider": rec.provider }));
@@ -427,9 +429,11 @@ impl Coordinator {
         } else {
             let _ = self.torrent.remove_torrent(&rec.info_hash, false).await;
         }
-        for p in [&rec.source_path, &rec.mp4_path].into_iter().flatten().map(Path::new).filter(|p| self.owns_path(p)) {
-            let _ = std::fs::remove_file(p);
-        }
+        crate::db::blocking(|| {
+            for p in [&rec.source_path, &rec.mp4_path].into_iter().flatten().map(Path::new).filter(|p| self.owns_path(p)) {
+                let _ = std::fs::remove_file(p);
+            }
+        });
         if let Some(mut e) = self.items.get_mut(key) {
             e.source_dropped = true; e.source_path = None; e.mp4_path = None;
             let _ = self.db.upsert_media(&e);
@@ -940,7 +944,12 @@ impl Coordinator {
     }
 
     pub async fn evict(&self, key: &str, reason: &str) {
-        if self.is_playback_protected(key) || self.is_next_of_playing(key) || self.packaging_tasks.contains_key(key) || self.media.live_sessions.contains_key(key) { return; }
+        let busy = || self.is_playback_protected(key) || self.is_next_of_playing(key) || self.packaging_tasks.contains_key(key) || self.media.live_sessions.contains_key(key);
+        if busy() { return; }
+        // An ensure or fallback in flight for this key holds its lock; skip and let the next sweep retry.
+        let lock = self.ensure_locks.entry(key.into()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        let Ok(_guard) = lock.try_lock() else { return };
+        if busy() { return; }
         let Some((_, rec)) = self.items.remove(key) else { return };
         self.runtime.remove(key);
         self.media.drop_vod(key);
@@ -948,9 +957,11 @@ impl Coordinator {
             if self.items.iter().any(|e| e.info_hash == rec.info_hash) { let _ = self.torrent.discard_file(&rec.info_hash, rec.file_index).await; }
             else { let _ = self.torrent.remove_torrent(&rec.info_hash, false).await; }
         }
-        for p in [&rec.source_path, &rec.mp4_path, &rec.srt_path].into_iter().flatten().map(Path::new).filter(|p| self.owns_path(p)) {
-            let _ = std::fs::remove_file(p);
-        }
+        // Files can be shared with other records (same torrent file); only the last owner removes them.
+        let doomed: Vec<&Path> = [&rec.source_path, &rec.mp4_path, &rec.srt_path].into_iter().flatten().map(Path::new)
+            .filter(|p| self.owns_path(p) && !self.items.iter().any(|e| [&e.source_path, &e.mp4_path, &e.srt_path].into_iter().flatten().any(|o| Path::new(o) == *p)))
+            .collect();
+        crate::db::blocking(|| for p in doomed { let _ = std::fs::remove_file(p); });
         let _ = self.db.delete_media(key);
         info!("evicted {key} ({reason})");
     }
@@ -967,6 +978,7 @@ impl Coordinator {
         loop {
             tick.tick().await;
             self.media.sweep_live();
+            self.prune_caches();
             if !self.config.is_current_release() { continue; }
             let (now, ret_ms) = (now_ms(), (self.config.policy.retention_secs as i64) * 1000);
             let expired: Vec<String> = self.items.iter()
@@ -976,6 +988,26 @@ impl Coordinator {
             for k in expired { self.evict(&k, "retention expired").await; }
             self.enforce_storage_limits().await;
         }
+    }
+
+    /// Drops expired or orphaned entries from the in-memory coordination maps. Entries that an
+    /// ensure, packaging task, reader or playback window still depends on are left alone.
+    pub fn prune_caches(&self) {
+        let (now, instant_ttl) = (now_ms(), |t: &Instant, secs: u64| t.elapsed() < Duration::from_secs(secs));
+        self.playback_next.retain(|_, v| v.1 > now);
+        self.channel_programs.retain(|_, v| v.1 > now);
+        self.source_failures.retain(|_, v| v.0 > now);
+        self.preparation_misses.retain(|_, t| instant_ttl(t, 180));
+        self.predict_recent.retain(|_, t| instant_ttl(t, 120));
+        self.warm_recent.retain(|_, v| instant_ttl(&v.0, 600));
+        self.prefetch_missed.retain(|_, t| instant_ttl(t, 6 * 3600));
+        self.next_of.retain(|_, cur| self.items.contains_key(cur.as_str()));
+        self.runtime.retain(|k, rt| {
+            self.items.contains_key(k) || rt.active_readers > 0 || rt.playback_until_ms > now
+                || self.packaging_tasks.contains_key(k) || self.preparing.contains_key(k)
+        });
+        // strong_count == 1 means nobody holds or is waiting on this lock; dashmap serialises this with entry().
+        self.ensure_locks.retain(|_, l| Arc::strong_count(l) > 1);
     }
 
     async fn enforce_storage_limits(&self) {
@@ -1074,4 +1106,107 @@ pub fn statvfs_free(path: &Path) -> u64 {
     let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else { return 0 };
     let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut sv) } == 0 { (sv.f_bavail as u64).saturating_mul(sv.f_frsize as u64) } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn coordinator(tag: &str) -> (Coordinator, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("streamd-coord-{tag}-{}-{}", std::process::id(), now_ms()));
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in [("CACHE_DIR", "cache"), ("LIVE_DIR", "live"), ("STATE_DIR", "state"), ("CHANNELS_FILE", "none.json"), ("TORRENTD_SOCK", "sock"), ("POLICY_FILE", "none.toml")] {
+            std::env::set_var(k, root.join(v));
+        }
+        std::env::set_var("PREFETCH", "0");
+        let config = Arc::new(Config::load());
+        std::fs::create_dir_all(&config.cache_dir).unwrap();
+        let db = Db::open(&config.state_dir, None).unwrap();
+        let torrent = TorrentClient::new(config.torrentd_sock.clone(), CancellationToken::new());
+        let cinemeta = CinemetaClient::new("http://127.0.0.1:9".into(), db.clone());
+        let providers = ProviderAggregator::new(config.clone(), db.clone(), cinemeta.clone());
+        let channels = Channels::load(&config.channels_file, &config.channels_tz, cinemeta.clone(), db.clone());
+        let media = MediaPackager::new(config.clone());
+        let incidents = IncidentManager::new(db.clone(), None, None);
+        (Coordinator::new(config, db, torrent, providers, cinemeta, channels, media, EventHub::new(), incidents), root)
+    }
+
+    fn record(coord: &Coordinator, id: &str, file: &str) -> MediaRecord {
+        let path = coord.config.cache_dir.join(file);
+        std::fs::write(&path, b"x").unwrap();
+        let rec = MediaRecord {
+            id: id.into(), media_type: "movie".into(), imdb_id: "tt1".into(), state: "complete".into(), staged_at: 1,
+            source_path: Some(path.to_string_lossy().into()), ..Default::default()
+        };
+        coord.items.insert(id.into(), rec.clone());
+        rec
+    }
+
+    #[tokio::test]
+    async fn prune_drops_expired_state_but_keeps_in_flight_entries() {
+        let (c, root) = coordinator("prune");
+        let now = now_ms();
+        c.playback_next.insert("old".into(), (None, now - 1));
+        c.playback_next.insert("live".into(), (None, now + 60_000));
+        c.channel_programs.insert("old".into(), (("a".into(), "b".into()), now - 1));
+        c.source_failures.insert("old".into(), (now - 1, "x".into()));
+        c.source_failures.insert("live".into(), (now + 60_000, "x".into()));
+        c.preparation_misses.insert("old".into(), Instant::now() - Duration::from_secs(400));
+        c.preparation_misses.insert("live".into(), Instant::now());
+        record(&c, "movie:tt1", "a.mkv");
+        c.next_of.insert("movie:tt2".into(), "movie:tt1".into());
+        c.next_of.insert("movie:tt9".into(), "movie:gone".into());
+        c.runtime.insert("movie:orphan".into(), LiveRuntime::default());
+        c.runtime.insert("movie:tt1".into(), LiveRuntime::default());
+        c.runtime.insert("movie:reader".into(), LiveRuntime { active_readers: 1, ..Default::default() });
+        c.runtime.insert("movie:packaging".into(), LiveRuntime::default());
+        c.packaging_tasks.insert("movie:packaging".into(), ());
+        let held = c.ensure_locks.entry("held".into()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        c.ensure_locks.insert("idle".into(), Arc::new(Mutex::new(())));
+
+        c.prune_caches();
+
+        assert_eq!(c.playback_next.len(), 1);
+        assert!(c.channel_programs.is_empty());
+        assert!(c.source_failures.contains_key("live") && !c.source_failures.contains_key("old"));
+        assert!(c.preparation_misses.contains_key("live") && !c.preparation_misses.contains_key("old"));
+        assert!(c.next_of.contains_key("movie:tt2") && !c.next_of.contains_key("movie:tt9"));
+        assert!(!c.runtime.contains_key("movie:orphan"));
+        assert!(["movie:tt1", "movie:reader", "movie:packaging"].iter().all(|k| c.runtime.contains_key(*k)));
+        assert!(c.ensure_locks.contains_key("held") && !c.ensure_locks.contains_key("idle"));
+        drop(held);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn evict_waits_out_an_in_flight_ensure() {
+        let (c, root) = coordinator("evict-busy");
+        let rec = record(&c, "movie:tt1", "a.mkv");
+        let lock = c.ensure_locks.entry(rec.id.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        let guard = lock.lock().await;
+        c.evict(&rec.id, "test").await;
+        assert!(c.items.contains_key(&rec.id), "record must survive while an ensure holds the key");
+        assert!(Path::new(rec.source_path.as_deref().unwrap()).exists());
+        drop(guard);
+        c.evict(&rec.id, "test").await;
+        assert!(!c.items.contains_key(&rec.id));
+        assert!(!Path::new(rec.source_path.as_deref().unwrap()).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn evict_keeps_files_still_used_by_another_record() {
+        let (c, root) = coordinator("evict-shared");
+        let first = record(&c, "movie:tt1", "shared.mkv");
+        let mut second = first.clone();
+        second.id = "movie:tt2".into();
+        c.items.insert(second.id.clone(), second);
+        c.evict("movie:tt1", "test").await;
+        assert!(Path::new(first.source_path.as_deref().unwrap()).exists(), "shared file must remain");
+        c.evict("movie:tt2", "test").await;
+        assert!(!Path::new(first.source_path.as_deref().unwrap()).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

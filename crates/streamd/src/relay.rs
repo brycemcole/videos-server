@@ -7,7 +7,66 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use url::{Host, Url};
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() { return public_v4(v4); }
+            let s = v6.segments();
+            !(v6.is_unspecified() || v6.is_loopback() || v6.is_multicast()
+                || s[0] & 0xfe00 == 0xfc00 // unique local
+                || s[0] & 0xffc0 == 0xfe80 // link local
+                || s[0] == 0x2001 && s[1] == 0x0db8 // documentation
+                || s[0] == 0x0064 && s[1] == 0xff9b // NAT64
+                || s[0] == 0x2002 // 6to4
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)) // v4-compatible
+        }
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified() || ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_broadcast()
+        || ip.is_multicast() || ip.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT / tailnet
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240)
+}
+
+/// Scheme, userinfo and literal-host policy. Hostnames are checked again at connect time by `PublicResolver`.
+pub fn url_allowed(u: &Url) -> bool {
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() { return false; }
+    match u.host() {
+        Some(Host::Ipv4(ip)) => is_public_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
+        Some(Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            !(d.is_empty() || d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".internal"))
+        }
+        None => false,
+    }
+}
+
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?
+                .filter(|a| is_public_ip(a.ip())).collect();
+            if addrs.is_empty() {
+                return Err("destination is not public".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RelaySource {
@@ -26,7 +85,13 @@ pub struct Relay {
 impl Relay {
     pub fn new(release: Option<String>) -> Self {
         let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 { attempt.error("too many redirects") }
+                else if !url_allowed(attempt.url()) { attempt.stop() }
+                else { attempt.follow() }
+            }))
+            .dns_resolver(Arc::new(PublicResolver))
+            .no_proxy()
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(30))
             .build()
@@ -58,7 +123,7 @@ impl Relay {
     }
 
     pub async fn media_kind(&self, source: &RelaySource) -> Option<&'static str> {
-        let url = Url::parse(&source.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        let url = Url::parse(&source.url).ok().filter(url_allowed)?;
         let send = |mut req: reqwest::RequestBuilder| {
             for (k, v) in &source.headers { req = req.header(k, v); }
             req.timeout(Duration::from_secs(2)).send()
@@ -86,7 +151,7 @@ impl Relay {
         let Some(src) = self.sources.get(token).map(|e| e.clone()) else {
             return StatusCode::GONE.into_response();
         };
-        if !Url::parse(&src.url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+        if !Url::parse(&src.url).is_ok_and(|u| url_allowed(&u)) {
             return StatusCode::BAD_GATEWAY.into_response();
         }
         let mut req = if method == Method::HEAD { self.http.head(&src.url) } else { self.http.get(&src.url) };
@@ -96,6 +161,7 @@ impl Relay {
             req = req.header("range", range);
         }
         let Ok(upstream) = req.send().await else { return StatusCode::BAD_GATEWAY.into_response(); };
+        if upstream.status().is_redirection() { return StatusCode::BAD_GATEWAY.into_response(); }
         let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let final_url = upstream.url().clone();
         let ct = upstream.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -104,7 +170,7 @@ impl Relay {
         if is_playlist && method != Method::HEAD && status == StatusCode::OK {
             let Ok(text) = upstream.text().await else { return StatusCode::BAD_GATEWAY.into_response(); };
             let rewrite = |uri: &str| -> Option<String> {
-                let resolved = final_url.join(uri).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+                let resolved = final_url.join(uri).ok().filter(url_allowed)?;
                 let mut headers = src.headers.clone();
                 if resolved.origin() != final_url.origin() {
                     headers.retain(|k, _| !matches!(k.to_ascii_lowercase().as_str(), "authorization" | "cookie" | "proxy-authorization"));
@@ -144,5 +210,24 @@ impl Relay {
         }
         let stream = upstream.bytes_stream().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
         builder.body(Body::from_stream(stream)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_policy() {
+        for ip in ["10.1.2.3", "127.0.0.1", "169.254.1.1", "192.168.1.5", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1"] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for u in ["ftp://example.com/x", "http://localhost/x", "http://127.0.0.1/", "http://[::1]/", "http://u:p@example.com/", "http://nas.local/"] {
+            assert!(!url_allowed(&Url::parse(u).unwrap()), "{u}");
+        }
+        assert!(url_allowed(&Url::parse("https://example.com/a.m3u8").unwrap()));
     }
 }

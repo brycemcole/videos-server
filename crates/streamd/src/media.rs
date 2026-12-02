@@ -7,12 +7,12 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tracing::{info, warn};
 
 const TEXT_SUBTITLES: &[&str] = &["mov_text", "subrip", "srt", "webvtt", "ass", "ssa"];
@@ -120,17 +120,26 @@ fn hls_audio_channels(track: &AudioTrack, tv_always_hls: bool) -> i32 {
     if hls_audio_copy(track, tv_always_hls) { track.channels } else if track.channels > 2 { 6 } else { 2 }
 }
 
-fn hls_video_args(probe: &MediaProbe) -> Vec<String> {
+fn hls_video_args(probe: &MediaProbe, seg_secs: &str) -> Vec<String> {
     if probe.video_copy_compatible() {
         let mut v = vec!["-c:v".into(), "copy".into()];
         if probe.video_codec == "hevc" { v.extend(["-tag:v".into(), "hvc1".into()]); }
         return v;
     }
     let mut v: Vec<String> = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"].map(String::from).to_vec();
+    // Force a keyframe on every segment boundary so segments match hls_time and stay aligned across renditions.
+    v.extend(["-force_key_frames".into(), format!("expr:gte(t,n_forced*{seg_secs})"), "-sc_threshold".into(), "0".into()]);
     if (probe.video_width > 0 && probe.video_width % 2 != 0) || (probe.video_height > 0 && probe.video_height % 2 != 0) {
         v.extend(["-vf".into(), "scale=trunc(iw/2)*2:trunc(ih/2)*2".into()]);
     }
     v
+}
+
+/// Output frame size as it will appear in the stream; only known when the probe reported one.
+fn hls_output_resolution(probe: &MediaProbe) -> Option<(i32, i32)> {
+    let (w, h) = (probe.video_width, probe.video_height);
+    if w <= 0 || h <= 0 { return None; }
+    if probe.video_copy_compatible() { Some((w, h)) } else { Some((w - w % 2, h - h % 2)) }
 }
 
 fn hls_mux_args(out_dir: &Path, seg_secs: &str, playlist_type: &str) -> Vec<String> {
@@ -147,7 +156,7 @@ fn append_hls_outputs(
     args: &mut Vec<String>, probe: &MediaProbe, dir: &Path, renditions: Option<&[String]>,
     include_subs: bool, seg_secs: &str, playlist_type: &str, tv_always_hls: bool,
 ) -> Result<()> {
-    let v_args = hls_video_args(probe);
+    let v_args = hls_video_args(probe, seg_secs);
     if let Some(rends) = renditions {
         std::fs::create_dir_all(dir.join("v"))?;
         for r in rends { std::fs::create_dir_all(dir.join(r))?; }
@@ -191,7 +200,7 @@ struct FfprobeStream {
 }
 
 pub async fn probe_input(input: &str, quick: bool) -> Result<MediaProbe> {
-    let mut cmd = Command::new("/usr/bin/ffprobe");
+    let mut cmd = Command::new(std::env::var_os("FFPROBE_BIN").unwrap_or_else(|| "/usr/bin/ffprobe".into()));
     cmd.args(["-v", "error"]);
     if quick { cmd.args(["-probesize", "2000000", "-analyzeduration", "2000000"]); }
     cmd.args([
@@ -263,7 +272,7 @@ pub struct LiveSession {
     pub failed: Arc<AtomicBool>,
     pub exited: Arc<AtomicBool>,
     pub last_access: Arc<std::sync::Mutex<Instant>>,
-    pub cancel: tokio::sync::watch::Sender<bool>,
+    pub cancel: watch::Sender<bool>,
 }
 
 impl LiveSession {
@@ -310,6 +319,7 @@ pub struct VodPackage {
     pub complete: bool,
     pub failed: bool,
     pub episode_title_verified: bool,
+    pub cancel: watch::Sender<bool>,
 }
 
 pub fn vod_hash_dir(vod_root: &Path, record_id: &str) -> PathBuf {
@@ -323,6 +333,7 @@ pub struct MediaPackager {
     live_root: PathBuf,
     live_overflow_root: PathBuf,
     vod_sem: Arc<Semaphore>,
+    session_gen: Arc<AtomicU64>,
     pub vod_sessions: Arc<DashMap<String, VodPackage>>,
     pub live_sessions: Arc<DashMap<String, LiveSession>>,
 }
@@ -334,6 +345,7 @@ impl MediaPackager {
         for d in [&live_root, &live_overflow_root] { let _ = std::fs::remove_dir_all(d); let _ = std::fs::create_dir_all(d); }
         let mgr = Self {
             vod_sem: Arc::new(Semaphore::new(config.policy.vod_parallel.max(1))),
+            session_gen: Arc::new(AtomicU64::new(0)),
             config, vod_root, live_root, live_overflow_root,
             vod_sessions: Arc::new(DashMap::new()), live_sessions: Arc::new(DashMap::new()),
         };
@@ -359,6 +371,7 @@ impl MediaPackager {
             self.vod_sessions.insert(meta.id.clone(), VodPackage {
                 id: meta.id, dir, info_hash: meta.info_hash, file_index: meta.file_index,
                 complete: true, failed: false, episode_title_verified: meta.episode_title_verified,
+                cancel: watch::channel(false).0,
             });
             restored += 1;
         }
@@ -374,9 +387,13 @@ impl MediaPackager {
         let full = e.dir.join(rel);
         (full.starts_with(&e.dir) && full.is_file()).then_some(full)
     }
+    /// A package still being built is cancelled and its builder removes the directory once ffmpeg has exited.
     pub fn drop_vod(&self, id: &str) {
         if let Some((_, pkg)) = self.vod_sessions.remove(id) {
-            if pkg.dir.starts_with(&self.vod_root) { let _ = std::fs::remove_dir_all(&pkg.dir); }
+            let _ = pkg.cancel.send(true);
+            if (pkg.complete || pkg.failed) && pkg.dir.starts_with(&self.vod_root) {
+                crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&pkg.dir); });
+            }
         }
     }
     pub fn is_live_ready(&self, id: &str, info_hash: &str, file_index: i32) -> bool {
@@ -389,7 +406,24 @@ impl MediaPackager {
         (full.starts_with(&s.dir) && full.is_file()).then_some(full)
     }
     pub fn drop_live(&self, id: &str) {
-        if let Some((_, s)) = self.live_sessions.remove(id) { let _ = s.cancel.send(true); let _ = std::fs::remove_dir_all(&s.dir); }
+        if let Some((_, s)) = self.live_sessions.remove(id) {
+            let _ = s.cancel.send(true);
+            // If ffmpeg is still running, its task removes the directory after the process exits.
+            if s.exited.load(AtomicOrdering::SeqCst) { crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&s.dir); }); }
+        }
+    }
+
+    /// Stops every ffmpeg job and waits briefly for them to exit and clean up.
+    pub async fn shutdown(&self, grace: Duration) {
+        let live: Vec<_> = self.live_sessions.iter().map(|e| (e.key().clone(), e.exited.clone())).collect();
+        for (id, _) in &live { self.drop_live(id); }
+        for e in self.vod_sessions.iter().filter(|e| !e.complete && !e.failed) { let _ = e.cancel.send(true); }
+        let deadline = tokio::time::Instant::now() + grace;
+        while tokio::time::Instant::now() < deadline
+            && (live.iter().any(|(_, x)| !x.load(AtomicOrdering::SeqCst)) || self.vod_sessions.iter().any(|e| !e.complete && !e.failed))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     pub fn sweep_live(&self) {
         let stale: Vec<String> = self.live_sessions.iter()
@@ -407,11 +441,12 @@ impl MediaPackager {
             if s.info_hash == info_hash && s.file_index == file_index && !s.failed.load(AtomicOrdering::Relaxed) { s.touch(); return; }
         }
         self.drop_live(record_id);
-        let dir = vod_hash_dir(&self.live_root, record_id);
-        let _ = std::fs::remove_dir_all(&dir);
+        let gen = self.session_gen.fetch_add(1, AtomicOrdering::Relaxed);
+        let unique = |root: &Path| { let d = vod_hash_dir(root, record_id); d.with_file_name(format!("{}-{gen}", d.file_name().and_then(|n| n.to_str()).unwrap_or("live"))) };
+        let dir = unique(&self.live_root);
         if std::fs::create_dir_all(&dir).is_err() { return; }
 
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (complete, failed, exited) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         self.live_sessions.insert(record_id.into(), LiveSession {
             dir: dir.clone(), info_hash: info_hash.into(), file_index, renditions: None,
@@ -419,8 +454,10 @@ impl MediaPackager {
             last_access: Arc::new(std::sync::Mutex::new(Instant::now())), cancel: cancel_tx,
         });
 
+        let overflow_dir = unique(&self.live_overflow_root);
         let (mgr, rid, imdb, hash, src) = (self.clone(), record_id.to_string(), imdb_id.to_string(), info_hash.to_string(), source_path.to_path_buf());
         tokio::spawn(async move {
+            let mut cleanup = LiveCleanup { dirs: vec![dir.clone()], exited: exited.clone(), cancel: cancel_rx.clone() };
             let mark_fail = || { failed.store(true, AtomicOrdering::Relaxed); exited.store(true, AtomicOrdering::Relaxed); };
             let seekable = src.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"));
             let internal_url = format!("http://127.0.0.1:{}/internal-source/{}", mgr.config.port, crate::http_api::b64_url(&rid));
@@ -434,9 +471,11 @@ impl MediaPackager {
             let mut dir = dir;
             let use_overflow = probe.duration_secs > 2700.0;
             if use_overflow {
-                let overflow = vod_hash_dir(&mgr.live_overflow_root, &rid);
-                let _ = std::fs::remove_dir_all(&overflow);
-                if std::fs::create_dir_all(&overflow).is_ok() { let _ = std::fs::remove_dir_all(&dir); dir = overflow; }
+                if std::fs::create_dir_all(&overflow_dir).is_ok() {
+                    cleanup.dirs.push(overflow_dir.clone());
+                    let _ = std::fs::remove_dir_all(&dir);
+                    dir = overflow_dir;
+                }
             }
             let renditions = (probe.audio_tracks.len() > 1).then(|| (0..probe.audio_tracks.len()).map(|i| format!("a{i}")).collect::<Vec<_>>());
             if let Some(mut e) = mgr.live_sessions.get_mut(&rid) { e.dir = dir.clone(); e.renditions = renditions.clone(); }
@@ -445,7 +484,7 @@ impl MediaPackager {
             args.push(if seekable { internal_url } else { "pipe:0".into() });
             if append_hls_outputs(&mut args, &probe, &dir, renditions.as_deref(), false, "4", "event", mgr.config.policy.tv_always_hls).is_err() { mark_fail(); return; }
             if renditions.is_some() {
-                let master = build_master_playlist(&probe.audio_tracks, &[], 8_000_000, mgr.config.policy.required_audio.get(&imdb).map(String::as_str), mgr.config.policy.tv_always_hls, true);
+                let master = build_master_playlist(&probe.audio_tracks, &[], 8_000_000, mgr.config.policy.required_audio.get(&imdb).map(String::as_str), mgr.config.policy.tv_always_hls, true, hls_output_resolution(&probe));
                 let _ = std::fs::write(dir.join("index.m3u8"), master);
             }
             info!("live HLS starting in {} for {rid} ({}, {} audio, {})",
@@ -481,7 +520,8 @@ impl MediaPackager {
                 failed.store(true, AtomicOrdering::Relaxed);
                 if !*cancel_rx.borrow() { warn!("live HLS {rid} stopped (status={:?}, feed_ok={}, stderr={stderr_tail})", status.and_then(|s| s.code()), feed_ok.load(AtomicOrdering::Relaxed)); }
             }
-            exited.store(true, AtomicOrdering::Relaxed);
+            exited.store(true, AtomicOrdering::SeqCst);
+            drop(cleanup);
         });
     }
 
@@ -496,19 +536,30 @@ impl MediaPackager {
             }
         }
         let dir = vod_hash_dir(&self.vod_root, record_id);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.vod_sessions.insert(record_id.into(), VodPackage {
             id: record_id.into(), dir: dir.clone(), info_hash: info_hash.into(), file_index,
-            complete: false, failed: false, episode_title_verified,
+            complete: false, failed: false, episode_title_verified, cancel: cancel_tx,
         });
-        let _permit = self.vod_sem.acquire().await.map_err(|_| anyhow!("packager semaphore closed"))?;
-        match self.build_vod_inner(record_id, imdb_id, info_hash, file_index, source_path, &dir, urgent, episode_title_verified).await {
-            Ok(()) => {
-                if let Some(mut s) = self.vod_sessions.get_mut(record_id) { s.complete = true; }
-                Ok(())
-            }
+        let permit = tokio::select! {
+            p = self.vod_sem.acquire() => p.map_err(|_| anyhow!("packager semaphore closed")),
+            _ = cancelled(&mut cancel_rx) => Err(anyhow!("packaging cancelled")),
+        };
+        let result = match permit {
+            Ok(_permit) => self.build_vod_inner(record_id, imdb_id, info_hash, file_index, source_path, &dir, urgent, episode_title_verified, &mut cancel_rx).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => match self.vod_sessions.get_mut(record_id) {
+                Some(mut s) => { s.complete = true; Ok(()) }
+                None => {
+                    crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&dir); });
+                    Err(anyhow!("packaging cancelled"))
+                }
+            },
             Err(e) => {
                 warn!("VOD HLS packaging failed for {record_id}: {e}");
-                let _ = std::fs::remove_dir_all(&dir);
+                crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&dir); });
                 if let Some(mut s) = self.vod_sessions.get_mut(record_id) { s.failed = true; }
                 Err(e)
             }
@@ -519,48 +570,83 @@ impl MediaPackager {
     async fn build_vod_inner(
         &self, record_id: &str, imdb_id: &str, info_hash: &str, file_index: i32,
         source_path: &Path, dir: &Path, urgent: bool, episode_title_verified: bool,
+        cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let started = Instant::now();
-        let probe = probe_input(&source_path.to_string_lossy(), false).await?;
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir)?;
+        let source_str = source_path.to_string_lossy().into_owned();
+        let probe = tokio::select! {
+            p = probe_input(&source_str, false) => p?,
+            _ = cancelled(cancel) => return Err(anyhow!("packaging cancelled")),
+        };
+        crate::db::blocking(|| -> Result<()> { let _ = std::fs::remove_dir_all(dir); std::fs::create_dir_all(dir)?; Ok(()) })?;
 
         let renditions = (probe.audio_tracks.len() > 1 || !probe.subtitle_tracks.is_empty()).then(|| {
             (0..probe.audio_tracks.len()).map(|i| format!("a{i}")).chain((0..probe.subtitle_tracks.len()).map(|i| format!("s{i}"))).collect::<Vec<_>>()
         });
         let mut args: Vec<String> = ["-v", "error", "-nostdin", "-y", "-i"].map(String::from).to_vec();
         args.push(source_path.to_string_lossy().into_owned());
-        append_hls_outputs(&mut args, &probe, dir, renditions.as_deref(), true, "6", "vod", self.config.policy.tv_always_hls)?;
+        crate::db::blocking(|| append_hls_outputs(&mut args, &probe, dir, renditions.as_deref(), true, "6", "vod", self.config.policy.tv_always_hls))?;
 
         let mut cmd = if urgent { let mut c = Command::new("ffmpeg"); c.args(&args); c }
             else { let mut c = Command::new("nice"); c.args(["-n", "12", "ffmpeg"]).args(&args); c };
-        let out = tokio::time::timeout(Duration::from_secs(600), cmd.stdin(Stdio::null()).stdout(Stdio::null()).kill_on_drop(true).output())
-            .await.map_err(|_| anyhow!("ffmpeg VOD packaging timed out"))??;
-        if !out.status.success() {
-            return Err(anyhow!("HLS packaging failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg error")));
-        }
-        let v_playlist = dir.join(if renditions.is_some() { "v/index.m3u8" } else { "index.m3u8" });
-        let v_text = std::fs::read_to_string(&v_playlist)?;
-        if !v_text.contains("#EXT-X-ENDLIST") || !v_text.contains("#EXTINF:") { return Err(anyhow!("incomplete HLS playlist produced")); }
-        let dur = parse_playlist_duration(&v_playlist);
-        if renditions.is_some() {
-            write_subtitle_playlists(dir, &probe.subtitle_tracks, dur, imdb_id, &self.config.policy)?;
-            let bytes = dir_size_bytes(&dir.join("v")) + dir_size_bytes(&dir.join("a0"));
-            let bw = ((8.0 * bytes as f64 / dur.max(1.0)) * 1.2).ceil().max(1.0) as u64;
-            let master = build_master_playlist(&probe.audio_tracks, &probe.subtitle_tracks, bw, self.config.policy.required_audio.get(imdb_id).map(String::as_str), self.config.policy.tv_always_hls, false);
-            std::fs::write(dir.join("index.m3u8"), master)?;
-        }
-        let meta = VodSessionMeta {
-            id: record_id.into(), info_hash: info_hash.into(), file_index, started_at: crate::db::now_ms(),
-            renditions, audio_default: self.config.policy.required_audio.get(imdb_id).cloned(),
-            tv_video_compatible: true, duration_secs: dur, episode_title_verified, v: 3,
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let stderr_task = child.stderr.take().map(|stderr| tokio::spawn(async move {
+            let (mut lines, mut last) = (BufReader::new(stderr).lines(), String::new());
+            while let Ok(Some(line)) = lines.next_line().await { if !line.trim().is_empty() { last = line; } }
+            last
+        }));
+        let status = tokio::select! {
+            r = tokio::time::timeout(Duration::from_secs(600), child.wait()) => match r {
+                Ok(status) => status?,
+                Err(_) => { let _ = child.kill().await; return Err(anyhow!("ffmpeg VOD packaging timed out")); }
+            },
+            _ = cancelled(cancel) => { let _ = child.kill().await; return Err(anyhow!("packaging cancelled")); }
         };
-        let tmp = dir.join("session.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string(&meta)?)?;
-        std::fs::rename(&tmp, dir.join("session.json"))?;
+        let last_err = match stderr_task { Some(t) => t.await.unwrap_or_default(), None => String::new() };
+        if !status.success() {
+            return Err(anyhow!("HLS packaging failed: {}", if last_err.is_empty() { "ffmpeg error" } else { last_err.as_str() }));
+        }
+        let policy = &self.config.policy;
+        crate::db::blocking(|| -> Result<()> {
+            let v_playlist = dir.join(if renditions.is_some() { "v/index.m3u8" } else { "index.m3u8" });
+            let v_text = std::fs::read_to_string(&v_playlist)?;
+            if !v_text.contains("#EXT-X-ENDLIST") || !v_text.contains("#EXTINF:") { return Err(anyhow!("incomplete HLS playlist produced")); }
+            let dur = parse_playlist_duration(&v_playlist);
+            if renditions.is_some() {
+                write_subtitle_playlists(dir, &probe.subtitle_tracks, dur, imdb_id, policy)?;
+                let bytes = dir_size_bytes(&dir.join("v")) + dir_size_bytes(&dir.join("a0"));
+                let bw = ((8.0 * bytes as f64 / dur.max(1.0)) * 1.2).ceil().max(1.0) as u64;
+                let master = build_master_playlist(&probe.audio_tracks, &probe.subtitle_tracks, bw, policy.required_audio.get(imdb_id).map(String::as_str), policy.tv_always_hls, false, hls_output_resolution(&probe));
+                std::fs::write(dir.join("index.m3u8"), master)?;
+            }
+            let meta = VodSessionMeta {
+                id: record_id.into(), info_hash: info_hash.into(), file_index, started_at: crate::db::now_ms(),
+                renditions: renditions.clone(), audio_default: policy.required_audio.get(imdb_id).cloned(),
+                tv_video_compatible: true, duration_secs: dur, episode_title_verified, v: 3,
+            };
+            let tmp = dir.join("session.json.tmp");
+            std::fs::write(&tmp, serde_json::to_string(&meta)?)?;
+            std::fs::rename(&tmp, dir.join("session.json"))?;
+            Ok(())
+        })?;
         info!("VOD HLS ready for {record_id} ({}, {} audio, {} subs) in {:.1}s",
             if probe.video_copy_compatible() { "copy" } else { "x264" }, probe.audio_tracks.len(), probe.subtitle_tracks.len(), started.elapsed().as_secs_f64());
         Ok(())
+    }
+}
+
+/// Resolves once cancellation is requested; stays pending if the sender went away without cancelling.
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|c| *c).await.is_err() { std::future::pending::<()>().await; }
+}
+
+/// Removes a live session's directories after its ffmpeg task ends, but only if the session was cancelled.
+struct LiveCleanup { dirs: Vec<PathBuf>, exited: Arc<AtomicBool>, cancel: watch::Receiver<bool> }
+
+impl Drop for LiveCleanup {
+    fn drop(&mut self) {
+        self.exited.store(true, AtomicOrdering::SeqCst);
+        if *self.cancel.borrow() { for d in &self.dirs { let _ = std::fs::remove_dir_all(d); } }
     }
 }
 
@@ -660,7 +746,7 @@ fn write_subtitle_playlists(root: &Path, subs: &[SubtitleTrack], duration: f64, 
 
 fn build_master_playlist(
     audio: &[AudioTrack], subs: &[SubtitleTrack], bandwidth: u64,
-    required_audio: Option<&str>, tv_always_hls: bool, live_start: bool,
+    required_audio: Option<&str>, tv_always_hls: bool, live_start: bool, resolution: Option<(i32, i32)>,
 ) -> String {
     let tags: Vec<Option<&str>> = audio.iter().map(audio_track_language).collect();
     let default_idx = tags.iter().position(|t| *t == Some(required_audio.unwrap_or("en"))).unwrap_or(0);
@@ -686,8 +772,62 @@ fn build_master_playlist(
         lines.push(format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\"{lang},DEFAULT=NO,AUTOSELECT=YES,FORCED=NO{chars},URI=\"s{i}/index.m3u8\""));
     }
     let sub_ref = if subs.is_empty() { "" } else { ",SUBTITLES=\"subs\"" };
-    lines.push(format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AUDIO=\"aud\"{sub_ref}"));
+    let res = resolution.map(|(w, h)| format!(",RESOLUTION={w}x{h}")).unwrap_or_default();
+    lines.push(format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}{res},AUDIO=\"aud\"{sub_ref}"));
     lines.push("v/index.m3u8".into());
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(codec: &str, pix: &str, w: i32, h: i32) -> MediaProbe {
+        MediaProbe {
+            duration_secs: 10.0, video_codec: codec.into(), video_pix_fmt: pix.into(), video_width: w, video_height: h,
+            audio_tracks: vec![], subtitle_tracks: vec![],
+        }
+    }
+
+    #[test]
+    fn x264_forces_keyframes_on_segment_boundaries() {
+        let args = hls_video_args(&probe("h264", "yuv420p10le", 1920, 1080), "6");
+        let i = args.iter().position(|a| a == "-force_key_frames").expect("keyframe flag");
+        assert_eq!(args[i + 1], "expr:gte(t,n_forced*6)");
+        assert!(args.windows(2).any(|w| w == ["-sc_threshold", "0"]));
+        assert!(!hls_video_args(&probe("h264", "yuv420p", 1920, 1080), "6").iter().any(|a| a == "-force_key_frames"));
+    }
+
+    #[test]
+    fn master_playlist_reports_known_resolution_only() {
+        let audio = vec![AudioTrack { codec_name: "aac".into(), profile: Some("LC".into()), channels: 2, sample_rate: 48000, language: Some("eng".into()), title: None }];
+        let with = build_master_playlist(&audio, &[], 1_000_000, None, true, false, Some((1280, 720)));
+        assert!(with.contains("#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,AUDIO=\"aud\""));
+        let without = build_master_playlist(&audio, &[], 1_000_000, None, true, false, None);
+        assert!(!without.contains("RESOLUTION"));
+    }
+
+    #[test]
+    fn output_resolution_matches_even_scaled_x264() {
+        assert_eq!(hls_output_resolution(&probe("h264", "yuv420p10le", 1281, 721)), Some((1280, 720)));
+        assert_eq!(hls_output_resolution(&probe("h264", "yuv420p", 1920, 1080)), Some((1920, 1080)));
+        assert_eq!(hls_output_resolution(&probe("h264", "yuv420p", 0, 0)), None);
+    }
+
+    #[test]
+    fn live_cleanup_removes_dirs_only_when_cancelled() {
+        let base = std::env::temp_dir().join(format!("streamd-live-cleanup-{}", std::process::id()));
+        let (keep, gone) = (base.join("keep"), base.join("gone"));
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&gone).unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = watch::channel(false);
+        drop(LiveCleanup { dirs: vec![keep.clone()], exited: exited.clone(), cancel: rx.clone() });
+        assert!(keep.is_dir() && exited.load(AtomicOrdering::SeqCst));
+        tx.send(true).unwrap();
+        drop(LiveCleanup { dirs: vec![gone.clone()], exited, cancel: rx });
+        assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

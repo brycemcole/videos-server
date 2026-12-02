@@ -14,8 +14,11 @@ apply_wg() {
   EP_PORT=${ENDPOINT#* }
 
   ip link show wg0 >/dev/null 2>&1 || ip link add wg0 type wireguard 2>/dev/null || WG_PROCESS_FOREGROUND=0 wireguard-go wg0
-  grep -vE '^(Address|DNS|ListenPort|FwMark|MTU) *=' "$CONF" > /tmp/wg.conf
-  wg setconf wg0 /tmp/wg.conf && rm -f /tmp/wg.conf
+  # The stripped config holds the private key: owner-only file, removed whether or not setconf succeeds.
+  WG_TMP=$(umask 077; mktemp /tmp/wg.XXXXXX)
+  grep -vE '^(Address|DNS|ListenPort|FwMark|MTU) *=' "$CONF" > "$WG_TMP" || true
+  if ! wg setconf wg0 "$WG_TMP"; then rm -f "$WG_TMP"; return 1; fi
+  rm -f "$WG_TMP"
   ip addr replace "$ADDR" dev wg0
   ip link set wg0 mtu 1420 up
   ip route replace "$EP_IP/32" via "$GW" dev eth0
@@ -60,6 +63,7 @@ fi
 
 mkdir -p /run/videos
 chown 1000:1000 /run/videos 2>/dev/null || true
+chmod 0700 /run/videos 2>/dev/null || true
 su-exec 1000:1000 /usr/local/bin/torrentd "$CACHE_DIR" "$SOCK" &
 DAEMON=$!
 trap 'kill -TERM $DAEMON 2>/dev/null; wait $DAEMON 2>/dev/null || true; exit 0' TERM INT
