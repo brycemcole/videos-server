@@ -78,7 +78,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: for script in scripts/*.sh; do bash -n "$script" || exit; done
-      - run: shellcheck --severity=error scripts/*.sh
+      - name: Check shell scripts with their own dialects
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update && sudo apt-get install -y zsh; }
+          zsh -n scripts/deploy.sh
+          for script in scripts/*.sh; do
+            if [ "$script" != scripts/deploy.sh ]; then
+              bash -n "$script"
+              shellcheck --severity=error "$script"
+            fi
+          done
       - run: python -m py_compile scripts/*.py
       - run: python -m unittest scripts/test_seed_release_cache.py -v
