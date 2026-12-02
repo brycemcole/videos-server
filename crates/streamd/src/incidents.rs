@@ -1,13 +1,13 @@
 use crate::db::{now_ms, Db, IncidentRecord};
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{info, warn};
 
 const DEDUPE_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+const MAX_FINGERPRINTS: usize = 2048;
 const MAX_DISPATCHES_PER_HOUR: usize = 3;
 const LOG_RING_CAP: usize = 120;
 const MAX_TEXT: usize = 1000;
@@ -54,7 +54,7 @@ pub struct IncidentManager {
     dispatch_token: Option<String>,
     ntfy_url: Option<String>,
     http: reqwest::Client,
-    recent_fingerprints: Arc<DashMap<String, i64>>,
+    recent_fingerprints: Arc<Mutex<(HashMap<String, i64>, i64)>>,
     dispatch_times: Arc<Mutex<VecDeque<i64>>>,
     log_ring: Arc<Mutex<VecDeque<String>>>,
 }
@@ -68,7 +68,7 @@ impl IncidentManager {
             dispatch_token: std::env::var("INCIDENT_DISPATCH_TOKEN").ok().filter(|t| t.len() >= 24),
             ntfy_url,
             http,
-            recent_fingerprints: Arc::new(DashMap::new()),
+            recent_fingerprints: Arc::new(Mutex::new((HashMap::new(), 0))),
             dispatch_times: Arc::new(Mutex::new(VecDeque::new())),
             log_ring: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAP))),
         }
@@ -112,10 +112,19 @@ impl IncidentManager {
         let fingerprint = format!("{clean_code}:{}", media_id.unwrap_or("global"));
         let incident_id = format!("inc-{}-{diag}", now / 1000);
 
-        if self.recent_fingerprints.get(&fingerprint).is_some_and(|t| now - *t < DEDUPE_COOLDOWN_MS) {
-            return IncidentSubmitResult { id: incident_id, deduplicated: true, dispatched: false };
+        {
+            let mut cache = self.recent_fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+            if now.saturating_sub(cache.1) >= 60_000 {
+                cache.0.retain(|_, ts| now.saturating_sub(*ts) < DEDUPE_COOLDOWN_MS);
+                cache.1 = now;
+            }
+            if cache.0.get(&fingerprint).is_some_and(|t| now.saturating_sub(*t) < DEDUPE_COOLDOWN_MS) {
+                return IncidentSubmitResult { id: incident_id, deduplicated: true, dispatched: false };
+            }
+            if cache.0.len() < MAX_FINGERPRINTS {
+                cache.0.insert(fingerprint.clone(), now);
+            }
         }
-        self.recent_fingerprints.insert(fingerprint.clone(), now);
 
         let payload = json!({
             "incidentId": incident_id, "fingerprint": fingerprint, "source": source,
@@ -125,7 +134,7 @@ impl IncidentManager {
         });
 
         let can_dispatch = {
-            let mut times = self.dispatch_times.lock().unwrap();
+            let mut times = self.dispatch_times.lock().unwrap_or_else(|e| e.into_inner());
             while times.front().is_some_and(|&t| now - t > 3_600_000) { times.pop_front(); }
             if times.len() < MAX_DISPATCHES_PER_HOUR { times.push_back(now); true } else { false }
         };
@@ -146,7 +155,7 @@ impl IncidentManager {
             let http = self.http.clone();
             let title = format!("[Videos] {clean_code} ({diag})");
             let body = format!(
-                "Media: {} {}\nSource: {source} ({})\nCause: {message}\nDispatching to Codex: {}",
+                "Media: {} {}\nSource: {source} ({})\nCause: {message}\nForwarding to incident recorder: {}",
                 media_type.unwrap_or(""), media_id.unwrap_or("n/a"), platform.unwrap_or("server"),
                 if dispatched { "yes" } else { "rate-limited/off" }
             );

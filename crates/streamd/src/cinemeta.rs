@@ -1,15 +1,16 @@
-use crate::db::{now_ms, Db};
-use dashmap::DashMap;
+use crate::db::{blocking, now_ms, Db};
+use dashmap::{mapref::entry::Entry, DashMap};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36";
+const MAX_INFLIGHT: usize = 32;
 const TTL_MS: i64 = 6 * 3600 * 1000;
 
 static SERIES_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(tt\d+):(\d+):(\d+)$").unwrap());
@@ -93,6 +94,7 @@ pub struct CinemetaClient {
     db: Db,
     mem: Arc<DashMap<String, (CinemetaMeta, i64)>>,
     inflight: Arc<DashMap<String, broadcast::Sender<Option<CinemetaMeta>>>>,
+    inflight_slots: Arc<Semaphore>,
 }
 
 impl CinemetaClient {
@@ -103,7 +105,7 @@ impl CinemetaClient {
             .pool_max_idle_per_host(8)
             .build()
             .expect("reqwest client");
-        Self { base_url, http, db, mem: Arc::new(DashMap::new()), inflight: Arc::new(DashMap::new()) }
+        Self { base_url, http, db, mem: Arc::new(DashMap::new()), inflight: Arc::new(DashMap::new()), inflight_slots: Arc::new(Semaphore::new(MAX_INFLIGHT)) }
     }
 
     pub async fn get_meta(&self, media_type: &str, id: &str) -> Option<CinemetaMeta> {
@@ -114,7 +116,7 @@ impl CinemetaClient {
         if let Some(hit) = self.mem.get(&key) {
             if fresh(&hit.0, hit.1) { return Some(hit.0.clone()); }
         }
-        let db_hit = self.db.get_cinemeta(&key)
+        let db_hit = blocking(|| self.db.get_cinemeta(&key))
             .and_then(|(json, ts)| serde_json::from_str::<CinemetaMeta>(&json).ok().map(|m| (m, ts)));
         if let Some((meta, ts)) = &db_hit {
             if fresh(meta, *ts) {
@@ -122,16 +124,20 @@ impl CinemetaClient {
                 return Some(meta.clone());
             }
         }
-        if let Some(tx) = self.inflight.get(&key) {
-            let mut rx = tx.subscribe();
-            drop(tx);
-            if let Ok(res) = rx.recv().await {
-                return res.or_else(|| db_hit.map(|(m, _)| m));
+        let fallback = || db_hit.as_ref().map(|(m, _)| m.clone());
+        let ticket = match self.inflight.entry(key.clone()) {
+            Entry::Occupied(e) => Err(e.get().subscribe()),
+            Entry::Vacant(e) => {
+                let Ok(slot) = self.inflight_slots.try_acquire() else { return fallback(); };
+                let (tx, _) = broadcast::channel(1);
+                e.insert(tx.clone());
+                Ok((tx, slot))
             }
-        }
-
-        let (tx, _) = broadcast::channel(1);
-        self.inflight.insert(key.clone(), tx.clone());
+        };
+        let (tx, _slot) = match ticket {
+            Ok(ticket) => ticket,
+            Err(mut rx) => return rx.recv().await.ok().flatten().or_else(fallback),
+        };
         let _guard = InflightGuard { map: self.inflight.clone(), key: key.clone() };
 
         let url = format!("{}/meta/{}/{}.json", self.base_url, urlencoding(media_type), urlencoding(id));
@@ -139,7 +145,7 @@ impl CinemetaClient {
             let resp = self.http.get(&url).send().await.ok().filter(|r| r.status().is_success())?;
             let meta: CinemetaMeta = serde_json::from_value(resp.json::<serde_json::Value>().await.ok()?.get("meta")?.clone()).ok()?;
             let ts = now_ms();
-            if let Ok(s) = serde_json::to_string(&meta) { self.db.put_cinemeta(&key, &s, ts); }
+            if let Ok(s) = serde_json::to_string(&meta) { blocking(|| self.db.put_cinemeta(&key, &s, ts)); }
             self.mem.insert(key.clone(), (meta.clone(), ts));
             if self.mem.len() > 512 {
                 if let Some(k) = self.mem.iter().next().map(|e| e.key().clone()) { self.mem.remove(&k); }

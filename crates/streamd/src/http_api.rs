@@ -1,5 +1,5 @@
 use crate::coordinator::{Coordinator, SourcePreferences};
-use crate::db::{now_ms, MyListItem};
+use crate::db::{blocking, now_ms, MyListItem};
 use crate::deployment::{hold_response, protect_playback, PlaybackGate};
 use crate::incidents::ClientIncidentInput;
 use crate::relay::{Relay, RelaySource};
@@ -414,8 +414,11 @@ async fn serve_live(
     };
     let reader = ReaderGuard::new(ctx.coord.clone(), owner.clone());
     if rest.ends_with(".m3u8") {
-        if !session.is_ready() { return retry_503("2"); }
-        let Some(body) = session.render_playlist(&rest) else { return StatusCode::NOT_FOUND.into_response(); };
+        let body = match blocking(|| session.is_ready().then(|| session.render_playlist(&rest))) {
+            None => return retry_503("2"),
+            Some(None) => return StatusCode::NOT_FOUND.into_response(),
+            Some(Some(body)) => body,
+        };
         let b = Response::builder().status(StatusCode::OK)
             .header("content-type", "application/vnd.apple.mpegurl").header("cache-control", "no-store")
             .header("access-control-allow-origin", "*").header("content-length", body.len());
