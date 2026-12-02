@@ -319,10 +319,12 @@ impl Db {
     }
 
     pub fn list_mylist_for_prefetch(&self) -> Vec<MyListItem> {
-        lock(&self.conn)
-            .query_row("SELECT items FROM app_mylist_snapshot WHERE id = 1", [], |r| r.get::<_, String>(0))
-            .optional().ok().flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let snapshot = {
+            let conn = lock(&self.conn);
+            conn.query_row("SELECT items FROM app_mylist_snapshot WHERE id = 1", [], |r| r.get::<_, String>(0))
+                .optional().ok().flatten()
+        }; // Release the connection before the fallback tries to lock it again.
+        snapshot.and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| self.list_mylist())
     }
 
@@ -384,6 +386,52 @@ mod tests {
         let db = Db::open(&dir, None).unwrap();
         db.upsert_media(&rec("movie:tt1", "tt1", "aa")).unwrap();
         assert_eq!(db.known_torrents("tt1").len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn prefetch_with_deadline(db: Db) -> Vec<MyListItem> {
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = send.send(db.list_mylist_for_prefetch()); });
+        recv.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("prefetch must not deadlock when reading the legacy My List")
+    }
+
+    fn db_with_legacy_mylist(dir: &Path) -> Db {
+        let db = Db::open(dir, None).unwrap();
+        lock(&db.conn).execute(
+            "INSERT INTO mylist_items VALUES ('tt123', 'movie', 'Legacy item', NULL, 42)", [],
+        ).unwrap();
+        db
+    }
+
+    #[test]
+    fn prefetch_uses_legacy_mylist_when_snapshot_is_missing() {
+        let dir = temp("prefetch-missing");
+        let items = prefetch_with_deadline(db_with_legacy_mylist(&dir));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "tt123");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prefetch_uses_legacy_mylist_when_snapshot_is_malformed() {
+        let dir = temp("prefetch-malformed");
+        let db = db_with_legacy_mylist(&dir);
+        lock(&db.conn).execute(
+            "INSERT INTO app_mylist_snapshot VALUES (1, 1, ?1)", ["{malformed"],
+        ).unwrap();
+        let items = prefetch_with_deadline(db);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "tt123");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prefetch_respects_a_valid_empty_snapshot() {
+        let dir = temp("prefetch-empty");
+        let db = db_with_legacy_mylist(&dir);
+        db.replace_app_mylist(1, &[]).unwrap();
+        assert!(prefetch_with_deadline(db).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

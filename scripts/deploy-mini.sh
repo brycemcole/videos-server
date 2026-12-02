@@ -19,8 +19,12 @@ fi
 
 retire_idle_releases() {
   [[ -f $route_file ]] || return 0
-  local active_rel lan_addr retired retired_stream retired_torrent retired_root status sealed
+  local active_rel lan_addr retired retired_stream retired_torrent retired_root status sealed audit_script audit_log
   active_rel=$(jq -er '.active' "$route_file") || return 0
+  [[ $active_rel =~ ^[a-z0-9]+$ ]] || fail "Invalid active release ID."
+  audit_script=$deploy_dir/source/$active_rel/scripts/cache_audit.py
+  [[ -f $audit_script ]] || fail "Active release has no retirement audit helper; keeping previous releases."
+  audit_log=$HOME/videos-state/cache-audit.jsonl
   lan_addr=$(docker port stremio 7477/tcp 2>/dev/null || true)
   mapfile -t retired_releases < <(jq -r --arg active "$active_rel" '.releases | keys[] | select(. != "legacy" and . != $active)' "$route_file")
   for retired in "${retired_releases[@]}"; do
@@ -32,11 +36,18 @@ retire_idle_releases() {
       sealed=$(deploy_sock "$retired_stream" -X POST http://localhost/seal 2>/dev/null || true)
       jq -e '.sealed == true and .activeRequests == 0 and .retryAfterSeconds == 0' <<<"$sealed" >/dev/null 2>&1 || continue
     fi
+    [[ $retired_root == "$deploy_dir/releases/$retired" && $retired_root != "$deploy_dir/releases/" ]] || fail "Refusing unsafe retired release path: $retired_root"
+    # Wait for worker shutdown before inventorying its filesystem; don't delete if logging fails.
+    if running "$retired_torrent"; then docker stop "$retired_torrent" >/dev/null; fi
+    python3 "$audit_script" inventory "$audit_log" "$retired" "$retired_root" "$active_rel"
     jq_update "$route_file" --arg retired "$retired" 'del(.releases[$retired])'
     [[ -n $lan_addr ]] && { curl -fsS --max-time 4 "http://$lan_addr/healthz" >/dev/null || true; }
     docker rm -f "$retired_stream" "$retired_torrent" >/dev/null 2>&1 || true
-    [[ $retired_root == "$deploy_dir/releases/$retired" && $retired_root != "$deploy_dir/releases/" ]] || fail "Refusing unsafe retired release path: $retired_root"
-    rm -rf -- "$retired_root"
+    if ! rm -rf -- "$retired_root"; then
+      python3 "$audit_script" failed "$audit_log" "$retired" "$retired_root" "$active_rel"
+      fail "Could not remove retired playback release $retired."
+    fi
+    python3 "$audit_script" finished "$audit_log" "$retired" "$retired_root" "$active_rel"
     log "Retired idle playback release $retired"
   done
   if [[ -d $deploy_dir/source ]]; then
@@ -233,7 +244,8 @@ for c in "$stream_name" "$torrent_name"; do docker inspect "$c" >/dev/null 2>&1 
 if [[ ! -f $release_root/media/media.db ]]; then
   if [[ $active == legacy ]]; then from_db=$HOME/videos-state/videos.db; from_cache=$HOME/stremio-cache-internal
   else from_db=$deploy_dir/releases/$active/media/media.db; from_cache=$deploy_dir/releases/$active/cache; fi
-  python3 "$source_dir/scripts/seed-release-cache.py" "$from_db" "$release_root/media/media.db" "$from_cache" "$release_root/cache"
+  CACHE_AUDIT_LOG="$HOME/videos-state/cache-audit.jsonl" CACHE_FROM_RELEASE="$active" CACHE_TO_RELEASE="$release" \
+    python3 "$source_dir/scripts/seed-release-cache.py" "$from_db" "$release_root/media/media.db" "$from_cache" "$release_root/cache"
 fi
 touch "$pending"
 

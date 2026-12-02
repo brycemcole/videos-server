@@ -762,7 +762,7 @@ private:
 
         session_->remove_torrent(job.handle);
         std::error_code ec;
-        fs::remove(target, ec);
+        // Payload deletion is handled and audited by streamd after updating selection.
         fs::remove(cache_dir_ / (job.info_hash + ".fastresume"), ec);
         resume_pending_.erase(job.info_hash);
 
@@ -836,7 +836,7 @@ private:
         }
         if (cmd == "discard_file") { cmd_discard_file(job, req.at("file_index").get<int>()); return {{"ok", true}}; }
         if (cmd == "remove_torrent") {
-            session_->remove_torrent(job.handle, req.value("delete_files", false) ? lt::session::delete_files : lt::remove_flags_t{});
+            session_->remove_torrent(job.handle);
             jobs_.erase(it);
             drop_job_state(digest);
             return {{"removed", digest}};

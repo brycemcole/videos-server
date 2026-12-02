@@ -24,4 +24,5 @@ search_ttl_recent_minutes = 30
 vod_parallel = 2
 startup_buffer_mb = 8
 tv_always_hls = true
-single_copy = true
+# Keep the raw source even after transcoding; reclaim it only through audited eviction.
+single_copy = false

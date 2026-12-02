@@ -1,5 +1,7 @@
 import hashlib, json, os, pathlib, shutil, sqlite3, subprocess, sys
 
+from cache_audit import record
+
 CACHE_MOUNT = pathlib.PurePosixPath("/home/bryce/cache")
 RESERVE_BYTES = int(os.environ.get("SEED_RESERVE_BYTES", 2 * 1024**3))
 
@@ -96,14 +98,14 @@ class Seeder:
             return False
 
 
-def seed(source_db, target_db, source_cache, target_cache):
+def seed(source_db, target_db, source_cache, target_cache, audit=None, source_release="legacy", target_release=None):
     source_db, target_db = pathlib.Path(source_db).resolve(), pathlib.Path(target_db)
     seeder = Seeder(source_cache, target_cache)
     src = sqlite3.connect(f"{source_db.as_uri()}?mode=ro", uri=True)
     try:
         src.row_factory = sqlite3.Row
         sql = src.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='media_items'").fetchone()[0]
-        items = src.execute("SELECT * FROM media_items WHERE state = 'complete'").fetchall()
+        items = src.execute("SELECT * FROM media_items").fetchall()
     finally:
         src.close()
 
@@ -116,15 +118,28 @@ def seed(source_db, target_db, source_cache, target_cache):
     out = sqlite3.connect(partial)
     try:
         out.execute(sql)
+        def log(item, event, reason, paths):
+            if audit:
+                record(audit, source_release, event, reason, item["id"], nextRelease=target_release,
+                       state=item["state"], paths=paths, vodReady=bool(item["vod_ready"]))
         for row in items:
             item = dict(row)
+            paths = {col: item[col] for col in ("source_path", "mp4_path", "srt_path") if item[col]}
+            if item["state"] != "complete":
+                log(item, "rollout_not_carried", "incomplete torrent is not a consistent cross-release snapshot", paths)
+                continue
             if item["id"].startswith("series:tt0149460:") and not item.get("episode_title_verified"):
+                log(item, "rollout_not_carried", "episode identity was not verified", paths)
                 continue
             for col in ("source_path", "mp4_path", "srt_path"):
                 item[col] = seeder.cached_file(item[col])
             item["vod_ready"], item["vod_dir"] = int(seeder.vod_package(item)), None
             if not (item["source_path"] or item["mp4_path"] or item["vod_ready"]):
+                log(row, "rollout_not_carried", "no eligible local source or complete VOD package was copied", paths)
                 continue
+            if any(item[col] != value for col, value in paths.items()) or (row["vod_ready"] and not item["vod_ready"]):
+                log(row, "rollout_partially_carried", "one or more cached representations were not copied", paths)
+            log(item, "rollout_carried", "copied verified playable cache", {col: item[col] for col in paths if item[col]})
             cols, binds = ", ".join(item), ", ".join("?" for _ in item)
             out.execute(f"INSERT INTO media_items ({cols}) VALUES ({binds})", tuple(item.values()))
             retained += 1
@@ -143,4 +158,5 @@ def seed(source_db, target_db, source_cache, target_cache):
 if __name__ == "__main__":
     if len(sys.argv) != 5:
         sys.exit("usage: seed-release-cache.py SOURCE_DB TARGET_DB SOURCE_CACHE TARGET_CACHE")
-    seed(*sys.argv[1:])
+    seed(*sys.argv[1:], audit=os.environ.get("CACHE_AUDIT_LOG"),
+         source_release=os.environ.get("CACHE_FROM_RELEASE", "legacy"), target_release=os.environ.get("CACHE_TO_RELEASE"))
