@@ -179,7 +179,7 @@ fn load_policy(path: &Path) -> Policy {
         search_ttl_recent_secs: c.search_ttl_recent_minutes.unwrap_or(30) * 60,
         vod_parallel: env_num("VOD_PARALLEL", c.vod_parallel.unwrap_or(2)).max(1),
         tv_always_hls: flag("TV_ALWAYS_HLS", c.tv_always_hls.unwrap_or(true)),
-        single_copy: flag("SINGLE_COPY", c.single_copy.unwrap_or(true)),
+        single_copy: flag("SINGLE_COPY", c.single_copy.unwrap_or(false)),
     }
 }
 

@@ -1,3 +1,4 @@
+mod cache_audit;
 mod channels;
 mod cinemeta;
 mod config;

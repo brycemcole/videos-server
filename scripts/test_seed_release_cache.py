@@ -2,6 +2,8 @@ import hashlib, importlib.util, json, pathlib, sqlite3, subprocess, sys, tempfil
 from unittest import mock
 
 HERE = pathlib.Path(__file__).parent
+sys.path.insert(0, str(HERE))
+from cache_audit import inventory
 spec = importlib.util.spec_from_file_location("seed_release_cache", HERE / "seed-release-cache.py")
 seed_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(seed_mod)
@@ -81,6 +83,38 @@ class SeedTests(unittest.TestCase):
         self.run_seed()
         self.assertFalse((old / "stale").exists())
         self.assertFalse((old / self.pkg_digest).exists())
+
+    def test_records_rollout_decision_per_episode_and_keeps_original(self):
+        log = self.root / "cache-audit.jsonl"
+        seed_mod.seed(self.src_db, self.dst_db, self.src_cache, self.dst_cache,
+                      audit=log, source_release="old", target_release="new")
+        events = {e["mediaId"]: e for e in map(json.loads, log.read_text().splitlines())}
+        self.assertEqual(events["item1"]["event"], "rollout_carried")
+        self.assertEqual(events["item4"]["event"], "rollout_not_carried")
+        self.assertIn("incomplete torrent", events["item4"]["reason"])
+        self.assertEqual(events["item4"]["details"]["nextRelease"], "new")
+        self.assertEqual(events["item4"]["details"]["paths"]["source_path"], "/home/bryce/cache/dl/a.mp4")
+        self.assertTrue((self.src_cache / "dl" / "a.mp4").is_file())
+
+    def test_audit_failure_prevents_seed_database_publication(self):
+        with self.assertRaises(IsADirectoryError):
+            seed_mod.seed(self.src_db, self.dst_db, self.src_cache, self.dst_cache, audit=self.root)
+        self.assertFalse(self.dst_db.exists())
+        self.assertTrue((self.src_cache / "dl" / "a.mp4").is_file())
+
+    def test_retirement_inventory_includes_uncatalogued_files(self):
+        root = self.root / "old"
+        (root / "cache").mkdir(parents=True)
+        (root / "media").mkdir()
+        (root / "cache" / "orphan.mkv").touch()
+        import shutil
+        shutil.copyfile(self.src_db, root / "media" / "media.db")
+        log = self.root / "cache-audit.jsonl"
+        inventory(log, "old", root, "new")
+        events = list(map(json.loads, log.read_text().splitlines()))
+        self.assertTrue(any(e["mediaId"] == "item4" and e["details"]["state"] == "downloading" for e in events))
+        self.assertTrue(any(e["event"] == "retiring_cache_path" and e["details"]["path"] == "cache/orphan.mkv" for e in events))
+        self.assertTrue((root / "cache" / "orphan.mkv").is_file())
 
 
 if __name__ == "__main__":

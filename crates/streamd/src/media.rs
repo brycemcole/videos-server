@@ -1,3 +1,4 @@
+use crate::cache_audit;
 use crate::config::{Config, Policy};
 use crate::torrent_client::TorrentClient;
 use anyhow::{anyhow, Result};
@@ -310,8 +311,19 @@ fn count_segments(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().filter(|l| l.starts_with("#EXTINF:")).count())
 }
 
+fn package_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().fold(0u64, |total, entry| {
+        let size = entry.file_type().ok().map_or(0, |kind| {
+            if kind.is_dir() { package_size(&entry.path()) }
+            else if kind.is_file() { entry.metadata().map_or(0, |meta| meta.len()) } else { 0 }
+        });
+        total.saturating_add(size)
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct VodPackage {
+    pub bytes: u64,
     pub id: String,
     pub dir: PathBuf,
     pub info_hash: String,
@@ -359,17 +371,17 @@ impl MediaPackager {
     }
 
     fn restore_existing_vod(&self, root: &Path, prune: bool) {
-        let discard = |d: &Path| { if prune { let _ = std::fs::remove_dir_all(d); } };
+        let discard = |d: &Path, key: Option<&str>, reason: &str| { if prune { let _ = cache_audit::remove(&self.config, key, reason, d, true); } };
         let Ok(entries) = std::fs::read_dir(root) else { return };
         let mut restored = 0usize;
         for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
             let meta = std::fs::read_to_string(dir.join("session.json")).ok().and_then(|t| serde_json::from_str::<VodSessionMeta>(&t).ok());
-            let Some(meta) = meta.filter(|m| m.v == 3 && !m.id.is_empty()) else { discard(&dir); continue; };
+            let Some(meta) = meta.filter(|m| m.v == 3 && !m.id.is_empty()) else { discard(&dir, None, "missing or invalid VOD metadata at startup"); continue; };
             if self.vod_sessions.get(&meta.id).is_some_and(|s| s.dir.is_dir()) { continue; }
             let playlist = dir.join(if meta.renditions.is_some() { "v/index.m3u8" } else { "index.m3u8" });
-            if !std::fs::read_to_string(&playlist).is_ok_and(|s| s.contains("#EXT-X-ENDLIST")) { discard(&dir); continue; }
+            if !std::fs::read_to_string(&playlist).is_ok_and(|s| s.contains("#EXT-X-ENDLIST")) { discard(&dir, Some(&meta.id), "incomplete VOD package at startup"); continue; }
             self.vod_sessions.insert(meta.id.clone(), VodPackage {
-                id: meta.id, dir, info_hash: meta.info_hash, file_index: meta.file_index,
+                id: meta.id, bytes: package_size(&dir), dir, info_hash: meta.info_hash, file_index: meta.file_index,
                 complete: true, failed: false, episode_title_verified: meta.episode_title_verified,
                 cancel: watch::channel(false).0,
             });
@@ -381,6 +393,10 @@ impl MediaPackager {
     pub fn is_vod_ready(&self, id: &str, info_hash: &str, file_index: i32) -> bool {
         self.vod_sessions.get(id).is_some_and(|s| s.complete && !s.failed && s.info_hash == info_hash && s.file_index == file_index && s.dir.is_dir())
     }
+    pub fn local_vod_bytes(&self) -> u64 {
+        self.vod_sessions.iter().filter(|p| p.complete && p.dir.starts_with(&self.vod_root))
+            .fold(0u64, |total, p| total.saturating_add(p.bytes))
+    }
     pub fn vod_dir(&self, id: &str) -> Option<PathBuf> { self.vod_sessions.get(id).map(|s| s.dir.clone()) }
     pub fn vod_file(&self, id: &str, rel: &str) -> Option<PathBuf> {
         let e = self.vod_sessions.get(id).filter(|e| e.complete)?;
@@ -388,11 +404,14 @@ impl MediaPackager {
         (full.starts_with(&e.dir) && full.is_file()).then_some(full)
     }
     /// A package still being built is cancelled and its builder removes the directory once ffmpeg has exited.
-    pub fn drop_vod(&self, id: &str) {
+    pub fn drop_vod(&self, id: &str, reason: &str) {
+        if let Some(pkg) = self.vod_sessions.get(id) {
+            if cache_audit::record(&self.config, "vod_drop_requested", Some(id), reason, serde_json::json!({"path": pkg.dir})).is_err() { return; }
+        }
         if let Some((_, pkg)) = self.vod_sessions.remove(id) {
             let _ = pkg.cancel.send(true);
             if (pkg.complete || pkg.failed) && pkg.dir.starts_with(&self.vod_root) {
-                crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&pkg.dir); });
+                crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(id), reason, &pkg.dir, true); });
             }
         }
     }
@@ -539,7 +558,7 @@ impl MediaPackager {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.vod_sessions.insert(record_id.into(), VodPackage {
             id: record_id.into(), dir: dir.clone(), info_hash: info_hash.into(), file_index,
-            complete: false, failed: false, episode_title_verified, cancel: cancel_tx,
+            bytes: 0, complete: false, failed: false, episode_title_verified, cancel: cancel_tx,
         });
         let permit = tokio::select! {
             p = self.vod_sem.acquire() => p.map_err(|_| anyhow!("packager semaphore closed")),
@@ -551,15 +570,15 @@ impl MediaPackager {
         };
         match result {
             Ok(()) => match self.vod_sessions.get_mut(record_id) {
-                Some(mut s) => { s.complete = true; Ok(()) }
+                Some(mut s) => { s.bytes = crate::db::blocking(|| package_size(&dir)); s.complete = true; Ok(()) }
                 None => {
-                    crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&dir); });
+                    crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(record_id), "VOD packaging cancelled", &dir, true); });
                     Err(anyhow!("packaging cancelled"))
                 }
             },
             Err(e) => {
                 warn!("VOD HLS packaging failed for {record_id}: {e}");
-                crate::db::blocking(|| { let _ = std::fs::remove_dir_all(&dir); });
+                crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(record_id), "VOD packaging failed", &dir, true); });
                 if let Some(mut s) = self.vod_sessions.get_mut(record_id) { s.failed = true; }
                 Err(e)
             }
@@ -578,7 +597,7 @@ impl MediaPackager {
             p = probe_input(&source_str, false) => p?,
             _ = cancelled(cancel) => return Err(anyhow!("packaging cancelled")),
         };
-        crate::db::blocking(|| -> Result<()> { let _ = std::fs::remove_dir_all(dir); std::fs::create_dir_all(dir)?; Ok(()) })?;
+        crate::db::blocking(|| -> Result<()> { cache_audit::remove(&self.config, Some(record_id), "rebuilding VOD package", dir, true)?; std::fs::create_dir_all(dir)?; Ok(()) })?;
 
         let renditions = (probe.audio_tracks.len() > 1 || !probe.subtitle_tracks.is_empty()).then(|| {
             (0..probe.audio_tracks.len()).map(|i| format!("a{i}")).chain((0..probe.subtitle_tracks.len()).map(|i| format!("s{i}"))).collect::<Vec<_>>()

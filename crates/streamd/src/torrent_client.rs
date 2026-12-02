@@ -255,8 +255,8 @@ impl TorrentClient {
     pub async fn discard_file(&self, info_hash: &str, file_index: i32) -> Result<()> {
         self.call(json!({"cmd": "discard_file", "info_hash": info_hash, "file_index": file_index})).await.map(|_| ())
     }
-    pub async fn remove_torrent(&self, info_hash: &str, delete_files: bool) -> Result<()> {
-        self.call(json!({"cmd": "remove_torrent", "info_hash": info_hash, "delete_files": delete_files})).await?;
+    pub async fn remove_torrent(&self, info_hash: &str) -> Result<()> {
+        self.call(json!({"cmd": "remove_torrent", "info_hash": info_hash})).await?;
         self.pieces.remove(info_hash);
         Ok(())
     }

@@ -1,3 +1,4 @@
+use crate::cache_audit;
 use crate::channels::Channels;
 use crate::cinemeta::{aired, episodes, parse_series_id, CinemetaClient};
 use crate::config::Config;
@@ -97,6 +98,7 @@ pub struct Coordinator {
     pub playback_next: Arc<DashMap<String, (Option<(String, String)>, i64)>>,
     pub channel_programs: Arc<DashMap<String, ((String, String), i64)>>,
     pub ensure_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    recent_playback_next: Arc<DashMap<String, i64>>,
     pub packaging_tasks: Arc<DashMap<String, ()>>,
     preparing: Arc<DashMap<String, ()>>,
     preparation_misses: Arc<DashMap<String, Instant>>,
@@ -118,7 +120,7 @@ impl Coordinator {
         let items = Arc::new(DashMap::new());
         let source_failures = Arc::new(DashMap::new());
         for mut rec in db.list_media() {
-            if requires_episode_title(&rec.id) && !rec.episode_title_verified { media.drop_vod(&rec.id); continue; }
+            if requires_episode_title(&rec.id) && !rec.episode_title_verified { media.drop_vod(&rec.id, "unverified episode identity on startup"); continue; }
             if rec.state != "complete" && rec.state != "error" { rec.state = "fetching".into(); }
             if media.is_vod_ready(&rec.id, &rec.info_hash, rec.file_index) { rec.vod_ready = true; }
             items.insert(rec.id.clone(), rec);
@@ -136,6 +138,7 @@ impl Coordinator {
             runtime: Arc::new(DashMap::new()), source_failures,
             next_of: Arc::new(DashMap::new()), playback_next: Arc::new(DashMap::new()),
             channel_programs: Arc::new(DashMap::new()), ensure_locks: Arc::new(DashMap::new()),
+            recent_playback_next: Arc::new(DashMap::new()),
             packaging_tasks: Arc::new(DashMap::new()), preparing: Arc::new(DashMap::new()),
             preparation_misses: Arc::new(DashMap::new()), warm_recent: Arc::new(DashMap::new()),
             predict_recent: Arc::new(DashMap::new()), prefetch_missed: Arc::new(DashMap::new()),
@@ -211,6 +214,7 @@ impl Coordinator {
         let k = format!("{media_type}:{id}");
         if !self.items.contains_key(&k) { return; }
         let now = now_ms();
+        self.recent_playback_next.insert(k.clone(), now + 24 * 60 * 60 * 1000);
         self.runtime.entry(k.clone()).or_default().playback_until_ms = now + 180_000;
         if let Some(mut rec) = self.items.get_mut(&k) {
             rec.last_touched_at = Some(now);
@@ -421,19 +425,27 @@ impl Coordinator {
         let Some(rec) = self.items.get(key).map(|r| r.clone()) else { return };
         let blocked = !rec.vod_ready || rec.source_dropped || self.is_playback_protected(key)
             || self.media.live_sessions.contains_key(key)
-            || rec.source_path.as_deref().is_some_and(|p| !self.owns_path(Path::new(p)) || self.items.iter().any(|e| e.key() != key && e.source_path.as_deref() == Some(p)))
+            || [&rec.source_path, &rec.mp4_path].into_iter().flatten().any(|p| !self.owns_path(Path::new(p))
+                || self.items.iter().any(|e| e.key() != key && [&e.source_path, &e.mp4_path, &e.srt_path].into_iter().flatten().any(|path| path == p)))
+            || self.items.iter().any(|e| e.key() != key && e.info_hash == rec.info_hash && e.file_index == rec.file_index)
             || self.items.iter().any(|e| e.key() != key && e.info_hash == rec.info_hash && e.state != "complete" && e.state != "error");
         if blocked { return; }
-        if self.items.iter().any(|e| e.key() != key && e.info_hash == rec.info_hash) {
-            let _ = self.torrent.discard_file(&rec.info_hash, rec.file_index).await;
-        } else {
-            let _ = self.torrent.remove_torrent(&rec.info_hash, false).await;
+        let reason = "single-copy: completed VOD replaces raw source";
+        if !self.media.is_vod_ready(key, &rec.info_hash, rec.file_index)
+            || cache_audit::record(&self.config, "source_replacement_started", Some(key), reason,
+                json!({"source": rec.source_path, "mp4": rec.mp4_path, "vod": self.media.vod_dir(key)})).is_err() { return; }
+        // The worker's file-discard calls can unlink media; only the coordinator may authorize a physical unlink.
+        let shared_torrent = self.items.iter().any(|e| e.key() != key && e.info_hash == rec.info_hash);
+        let detached = if shared_torrent { self.torrent.discard_file(&rec.info_hash, rec.file_index).await }
+            else { self.torrent.remove_torrent(&rec.info_hash).await };
+        if let Err(e) = detached {
+            warn!("source replacement for {key} could not detach torrent: {e}");
+            return;
         }
-        crate::db::blocking(|| {
-            for p in [&rec.source_path, &rec.mp4_path].into_iter().flatten().map(Path::new).filter(|p| self.owns_path(p)) {
-                let _ = std::fs::remove_file(p);
-            }
-        });
+        if crate::db::blocking(|| {
+            [&rec.source_path, &rec.mp4_path].into_iter().flatten().map(Path::new).filter(|p| self.owns_path(p))
+                .try_for_each(|p| cache_audit::remove(&self.config, Some(key), reason, p, false))
+        }).is_err() { return; }
         if let Some(mut e) = self.items.get_mut(key) {
             e.source_dropped = true; e.source_path = None; e.mp4_path = None;
             let _ = self.db.upsert_media(&e);
@@ -536,7 +548,7 @@ impl Coordinator {
                 watched_at: previous.and_then(|r| r.watched_at), evict_at: previous.and_then(|r| r.evict_at),
                 episode_title_verified: title_req, ..Default::default()
             };
-            if let Some(old) = previous { self.media.drop_live(&old.id); self.media.drop_vod(&old.id); }
+            if let Some(old) = previous { self.media.drop_live(&old.id); self.media.drop_vod(&old.id, "replaced by verified library source"); }
             self.items.insert(key.into(), rec.clone());
             let _ = self.db.upsert_media(&rec);
             self.cleanup_replaced_hash(previous, &rec.info_hash).await;
@@ -549,7 +561,7 @@ impl Coordinator {
 
     async fn cleanup_replaced_hash(&self, previous: Option<&MediaRecord>, new_hash: &str) {
         if let Some(old) = previous.filter(|o| o.info_hash != new_hash && !self.items.iter().any(|i| i.info_hash == o.info_hash)) {
-            let _ = self.torrent.remove_torrent(&old.info_hash, false).await;
+            let _ = self.torrent.remove_torrent(&old.info_hash).await;
         }
     }
 
@@ -641,12 +653,12 @@ impl Coordinator {
         if let Some(old) = &previous {
             if old.id != key || (old.state != "error" && (self.is_playback_protected(&old.id) || self.items.get(&old.id).is_some_and(|i| i.state == "complete"))) {
                 if candidate.info_hash != old.info_hash && !self.items.iter().any(|i| i.info_hash == candidate.info_hash) {
-                    let _ = self.torrent.remove_torrent(&candidate.info_hash, false).await;
+                    let _ = self.torrent.remove_torrent(&candidate.info_hash).await;
                 }
                 return self.get_record(media_type, id).or_else(|| Some(old.clone()));
             }
             self.media.drop_live(&old.id);
-            self.media.drop_vod(&old.id);
+            self.media.drop_vod(&old.id, "replaced by a different source");
         }
         self.items.insert(key.clone(), rec.clone());
         let mut rt = self.runtime.entry(key.clone()).or_default();
@@ -682,7 +694,7 @@ impl Coordinator {
                 .filter(|(_, c)| !self.source_failed_for(key, &c.info_hash)).map(|(i, c)| (i, c.clone())).collect()
         }).unwrap_or_default();
         if !self.items.iter().any(|e| e.key() != key && e.info_hash == rec.info_hash) {
-            let _ = self.torrent.remove_torrent(&rec.info_hash, torrent_wide).await;
+            let _ = self.torrent.remove_torrent(&rec.info_hash).await;
         }
         let mut next = None;
         for (i, c) in alts {
@@ -711,7 +723,7 @@ impl Coordinator {
         self.incidents.note(format!("fallback for {key} ({reason}) -> {}", cand.filename));
         info!("fallback for {key} ({reason}): {}", cand.filename);
         self.media.drop_live(key);
-        self.media.drop_vod(key);
+        self.media.drop_vod(key, "source fallback");
         if let Some(mut e) = self.items.get_mut(key) {
             *e = MediaRecord {
                 id: e.id.clone(), media_type: e.media_type.clone(), imdb_id: e.imdb_id.clone(),
@@ -740,7 +752,7 @@ impl Coordinator {
             self.preparation_misses.remove(&key);
             self.source_failures.retain(|k, _| !k.starts_with(&format!("{key}|")));
             if let Some(rec) = &record {
-                if self.media.vod_sessions.get(&rec.id).is_some_and(|s| s.failed) { self.media.drop_vod(&rec.id); }
+                if self.media.vod_sessions.get(&rec.id).is_some_and(|s| s.failed) { self.media.drop_vod(&rec.id, "retry failed VOD package"); }
             }
         }
         if preferences.rebuild {
@@ -938,37 +950,63 @@ impl Coordinator {
         })
     }
 
-    fn is_evictable(&self, key: &str, rec: &MediaRecord, allow_pinned: bool) -> bool {
-        self.is_local(rec) && (allow_pinned || !rec.pinned) && !self.is_playback_protected(key)
-            && !self.is_next_of_playing(key) && !self.media.live_sessions.contains_key(key)
+    fn recently_played(&self, rec: &MediaRecord) -> bool {
+        rec.reason == "play" && now_ms().saturating_sub(rec.last_touched_at.unwrap_or(rec.staged_at)) < 24 * 60 * 60 * 1000
+    }
+
+    fn is_evictable(&self, key: &str, rec: &MediaRecord, emergency: bool) -> bool {
+        self.is_local(rec) && (emergency || (!rec.pinned && !self.recently_played(rec)
+            && !self.next_of.get(key).is_some_and(|cur| self.recent_playback_next.get(cur.value()).is_some_and(|until| *until > now_ms()))))
+            && !self.is_playback_protected(key) && !self.is_next_of_playing(key) && !self.media.live_sessions.contains_key(key)
     }
 
     pub async fn evict(&self, key: &str, reason: &str) {
         let busy = || self.is_playback_protected(key) || self.is_next_of_playing(key) || self.packaging_tasks.contains_key(key) || self.media.live_sessions.contains_key(key);
         if busy() { return; }
-        // An ensure or fallback in flight for this key holds its lock; skip and let the next sweep retry.
         let lock = self.ensure_locks.entry(key.into()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
         let Ok(_guard) = lock.try_lock() else { return };
         if busy() { return; }
-        let Some((_, rec)) = self.items.remove(key) else { return };
-        self.runtime.remove(key);
-        self.media.drop_vod(key);
-        if !rec.info_hash.is_empty() {
-            if self.items.iter().any(|e| e.info_hash == rec.info_hash) { let _ = self.torrent.discard_file(&rec.info_hash, rec.file_index).await; }
-            else { let _ = self.torrent.remove_torrent(&rec.info_hash, false).await; }
-        }
-        // Files can be shared with other records (same torrent file); only the last owner removes them.
-        let doomed: Vec<&Path> = [&rec.source_path, &rec.mp4_path, &rec.srt_path].into_iter().flatten().map(Path::new)
-            .filter(|p| self.owns_path(p) && !self.items.iter().any(|e| [&e.source_path, &e.mp4_path, &e.srt_path].into_iter().flatten().any(|o| Path::new(o) == *p)))
+        let Some(rec) = self.items.get(key).map(|r| r.clone()) else { return };
+        // Policy rejection (wrong episode/release) may override a resume grace period, never active playback.
+        if reason != "release now avoided by policy" && !self.is_evictable(key, &rec, reason == "storage reserve") { return; }
+        let doomed: HashSet<&Path> = [&rec.source_path, &rec.mp4_path, &rec.srt_path].into_iter().flatten().map(Path::new)
+            .filter(|p| self.owns_path(p) && !self.items.iter().any(|e| e.key() != key
+                && [&e.source_path, &e.mp4_path, &e.srt_path].into_iter().flatten().any(|o| Path::new(o) == *p)))
             .collect();
-        crate::db::blocking(|| for p in doomed { let _ = std::fs::remove_file(p); });
-        let _ = self.db.delete_media(key);
+        if cache_audit::record(&self.config, "eviction_started", Some(key), reason, json!({
+            "state": rec.state, "files": doomed, "vod": self.media.vod_dir(key), "bytes": rec.bytes,
+            "lastTouchedAt": rec.last_touched_at, "recentlyPlayed": self.recently_played(&rec)
+        })).is_err() { return; }
+        if !rec.info_hash.is_empty() {
+            let shared: Vec<bool> = self.items.iter().filter(|e| e.key() != key && e.info_hash == rec.info_hash)
+                .map(|e| e.file_index == rec.file_index).collect();
+            let detached = if shared.contains(&true) { Ok(()) } else if !shared.is_empty() {
+                self.torrent.discard_file(&rec.info_hash, rec.file_index).await
+            } else { self.torrent.remove_torrent(&rec.info_hash).await };
+            if let Err(e) = detached {
+                // An already missing torrent is benign (for example a seeded completed file).
+                warn!("torrent detach at eviction for {key}: {e}");
+            }
+        }
+        if busy() || (reason != "release now avoided by policy"
+            && !self.items.get(key).is_some_and(|r| self.is_evictable(key, &r, reason == "storage reserve"))) { return; }
+        if crate::db::blocking(|| doomed.into_iter().try_for_each(|p| cache_audit::remove(&self.config, Some(key), reason, p, false))).is_err() {
+            return;
+        }
+        if let Err(e) = self.db.delete_media(key) {
+            warn!("could not remove cache record for {key}: {e}");
+            return;
+        }
+        self.items.remove(key);
+        self.runtime.remove(key);
+        self.media.drop_vod(key, reason);
+        let _ = cache_audit::record(&self.config, "eviction_finished", Some(key), reason, json!({}));
         info!("evicted {key} ({reason})");
     }
 
     pub fn used_bytes(&self) -> u64 {
         let mut seen = HashSet::new();
-        self.items.iter().filter(|r| self.is_local(r)).fold(0u64, |acc, r| {
+        self.items.iter().filter(|r| self.is_local(r) && !r.source_dropped).fold(self.media.local_vod_bytes(), |acc, r| {
             if seen.insert(r.source_path.clone().unwrap_or_else(|| r.id.clone())) { acc.saturating_add(r.bytes.max(0) as u64) } else { acc }
         })
     }
@@ -994,6 +1032,7 @@ impl Coordinator {
     /// ensure, packaging task, reader or playback window still depends on are left alone.
     pub fn prune_caches(&self) {
         let (now, instant_ttl) = (now_ms(), |t: &Instant, secs: u64| t.elapsed() < Duration::from_secs(secs));
+        self.recent_playback_next.retain(|_, until| *until > now);
         self.playback_next.retain(|_, v| v.1 > now);
         self.channel_programs.retain(|_, v| v.1 > now);
         self.source_failures.retain(|_, v| v.0 > now);
@@ -1209,4 +1248,43 @@ mod tests {
         assert!(!Path::new(first.source_path.as_deref().unwrap()).exists());
         let _ = std::fs::remove_dir_all(root);
     }
+    #[tokio::test]
+    async fn recently_played_and_next_survive_ordinary_pressure_but_not_disk_emergency() {
+        let (c, root) = coordinator("resume-grace");
+        let current = record(&c, "series:tt1:9:2", "current.mkv");
+        let next = record(&c, "series:tt1:9:3", "next.mkv");
+        c.heartbeat("series", "tt1:9:2");
+        c.next_of.insert(next.id.clone(), current.id.clone());
+        c.runtime.remove(&current.id); // The short live heartbeat expired.
+        c.evict(&current.id, "cache cap").await;
+        c.evict(&next.id, "cache cap").await;
+        assert!(Path::new(current.source_path.as_deref().unwrap()).exists());
+        assert!(Path::new(next.source_path.as_deref().unwrap()).exists());
+        assert!(!c.config.state_dir.join("cache-audit.jsonl").exists());
+
+        c.evict(&current.id, "storage reserve").await;
+        let log = std::fs::read_to_string(c.config.state_dir.join("cache-audit.jsonl")).unwrap();
+        let entries: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(entries[0]["event"], "eviction_started");
+        assert_eq!(entries[0]["mediaId"], current.id);
+        assert_eq!(entries[0]["reason"], "storage reserve");
+        assert_eq!(entries[0]["details"]["recentlyPlayed"], true);
+        assert_eq!(entries[2]["event"], "remove_path_finished");
+        assert_eq!(entries[2]["details"]["status"], "removed");
+        assert_eq!(entries[3]["event"], "eviction_finished");
+        assert!(!Path::new(current.source_path.as_deref().unwrap()).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_payload_if_audit_cannot_be_written() {
+        let (c, root) = coordinator("evict-no-audit");
+        let rec = record(&c, "movie:tt1", "a.mkv");
+        std::fs::create_dir(c.config.state_dir.join("cache-audit.jsonl")).unwrap();
+        c.evict(&rec.id, "retention expired").await;
+        assert!(c.items.contains_key(&rec.id));
+        assert!(Path::new(rec.source_path.as_deref().unwrap()).is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }
