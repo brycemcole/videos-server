@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -321,8 +321,88 @@ fn package_size(dir: &Path) -> u64 {
     })
 }
 
+// Our generated playlists only use relative, local URIs. Keep the referenced
+// file set so the HTTP path can distinguish an actual loss from an unknown URL
+// without rereading all the playlists on every segment request.
+#[derive(Debug)]
+pub(crate) struct VodManifest {
+    files: HashSet<PathBuf>,
+}
+
+impl VodManifest {
+    fn load(root: &Path) -> Result<Self> {
+        let mut files = HashSet::new();
+        let mut playlists = vec![PathBuf::from("index.m3u8")];
+        while let Some(playlist) = playlists.pop() {
+            if !files.insert(playlist.clone()) { continue; }
+            let text = std::fs::read_to_string(root.join(&playlist))?;
+            if text.lines().next() != Some("#EXTM3U") { return Err(anyhow!("invalid HLS playlist")); }
+            let media = text.lines().any(|line| line.starts_with("#EXTINF:"));
+            let master = text.lines().any(|line| line.starts_with("#EXT-X-STREAM-INF:"));
+            if !(media ^ master) || (media && !text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST")) {
+                return Err(anyhow!("incomplete HLS playlist"));
+            }
+            let parent = playlist.parent().unwrap_or_else(|| Path::new(""));
+            let mut media_segments = 0;
+            let mut variants = 0;
+            for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                let bare = !line.starts_with('#');
+                let uri = if bare { Some(line) } else {
+                    line.split_once("URI=\"").and_then(|(_, value)| value.split_once('"').map(|(uri, _)| uri))
+                };
+                let Some(uri) = uri else { continue };
+                let relative = Path::new(uri);
+                if uri.is_empty() || uri.contains([':', '?', '#', '%', '\\'])
+                    || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+                    return Err(anyhow!("invalid local HLS reference"));
+                }
+                let referenced = parent.join(relative);
+                if referenced.extension().is_some_and(|extension| extension == "m3u8") {
+                    if !master || referenced == playlist || !referenced.starts_with("v") &&
+                        !referenced.components().next().is_some_and(|part| {
+                            let name = part.as_os_str().to_string_lossy();
+                            name.strip_prefix(['a', 's']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                        }) {
+                        return Err(anyhow!("unexpected HLS rendition"));
+                    }
+                    variants += usize::from(bare);
+                    playlists.push(referenced);
+                } else {
+                    if !media { return Err(anyhow!("unexpected media reference in HLS master")); }
+                    media_segments += usize::from(bare);
+                    files.insert(referenced);
+                }
+            }
+            if (master && variants == 0) || (media && media_segments == 0) {
+                return Err(anyhow!("empty HLS playlist"));
+            }
+        }
+        let manifest = Self { files };
+        if !manifest.intact(root) { return Err(anyhow!("missing or empty HLS asset")); }
+        Ok(manifest)
+    }
+
+    fn intact(&self, root: &Path) -> bool {
+        self.files.iter().all(|p| intact_media_file(&root.join(p)))
+    }
+}
+
+pub(crate) fn intact_media_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+#[derive(Debug)]
+pub(crate) struct VodPlaybackBusy;
+
+impl std::fmt::Display for VodPlaybackBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("VOD replacement deferred during playback") }
+}
+impl std::error::Error for VodPlaybackBusy {}
+
 #[derive(Debug, Clone)]
 pub struct VodPackage {
+    manifest: Option<Arc<VodManifest>>,
+    needs_rebuild: bool,
     pub bytes: u64,
     pub id: String,
     pub dir: PathBuf,
@@ -378,10 +458,12 @@ impl MediaPackager {
             let meta = std::fs::read_to_string(dir.join("session.json")).ok().and_then(|t| serde_json::from_str::<VodSessionMeta>(&t).ok());
             let Some(meta) = meta.filter(|m| m.v == 3 && !m.id.is_empty()) else { discard(&dir, None, "missing or invalid VOD metadata at startup"); continue; };
             if self.vod_sessions.get(&meta.id).is_some_and(|s| s.dir.is_dir()) { continue; }
-            let playlist = dir.join(if meta.renditions.is_some() { "v/index.m3u8" } else { "index.m3u8" });
-            if !std::fs::read_to_string(&playlist).is_ok_and(|s| s.contains("#EXT-X-ENDLIST")) { discard(&dir, Some(&meta.id), "incomplete VOD package at startup"); continue; }
+            let Ok(manifest) = VodManifest::load(&dir) else {
+                discard(&dir, Some(&meta.id), "missing or incomplete VOD assets at startup");
+                continue;
+            };
             self.vod_sessions.insert(meta.id.clone(), VodPackage {
-                id: meta.id, bytes: package_size(&dir), dir, info_hash: meta.info_hash, file_index: meta.file_index,
+                id: meta.id, manifest: Some(Arc::new(manifest)), needs_rebuild: false, bytes: package_size(&dir), dir, info_hash: meta.info_hash, file_index: meta.file_index,
                 complete: true, failed: false, episode_title_verified: meta.episode_title_verified,
                 cancel: watch::channel(false).0,
             });
@@ -391,18 +473,38 @@ impl MediaPackager {
     }
 
     pub fn is_vod_ready(&self, id: &str, info_hash: &str, file_index: i32) -> bool {
-        self.vod_sessions.get(id).is_some_and(|s| s.complete && !s.failed && s.info_hash == info_hash && s.file_index == file_index && s.dir.is_dir())
+        self.vod_sessions.get(id).is_some_and(|s| s.complete && !s.failed && s.info_hash == info_hash && s.file_index == file_index && s.manifest.is_some() && intact_media_file(&s.dir.join("index.m3u8")))
     }
     pub fn local_vod_bytes(&self) -> u64 {
         self.vod_sessions.iter().filter(|p| p.complete && p.dir.starts_with(&self.vod_root))
             .fold(0u64, |total, p| total.saturating_add(p.bytes))
     }
     pub fn vod_dir(&self, id: &str) -> Option<PathBuf> { self.vod_sessions.get(id).map(|s| s.dir.clone()) }
-    pub fn vod_file(&self, id: &str, rel: &str) -> Option<PathBuf> {
-        let e = self.vod_sessions.get(id).filter(|e| e.complete)?;
-        let full = e.dir.join(rel);
-        (full.starts_with(&e.dir) && full.is_file()).then_some(full)
+    pub(crate) fn vod_file(&self, id: &str, rel: &str) -> Option<(PathBuf, Arc<VodManifest>)> {
+        let e = self.vod_sessions.get(id).filter(|e| e.complete && !e.failed)?;
+        let files = e.manifest.as_ref().filter(|m| m.files.contains(Path::new(rel)))?;
+        Some((e.dir.join(rel), files.clone()))
     }
+
+    pub(crate) fn invalid_vods(&self) -> Vec<(String, Arc<VodManifest>)> {
+        let snapshots: Vec<_> = self.vod_sessions.iter().filter_map(|e| {
+            Some((e.id.clone(), e.dir.clone(), e.manifest.as_ref()?.clone()))
+        }).collect();
+        snapshots.into_iter().filter_map(|(id, dir, manifest)| {
+            (!manifest.intact(&dir)).then_some((id, manifest))
+        }).collect()
+    }
+
+    pub(crate) fn invalidate_vod(&self, id: &str, manifest: &Arc<VodManifest>) -> bool {
+        let Some(mut current) = self.vod_sessions.get_mut(id) else { return false };
+        if !current.complete || !current.manifest.as_ref().is_some_and(|m| Arc::ptr_eq(m, manifest)) { return false; }
+        // Deindex rather than unlink. A request holding a previous file descriptor can finish.
+        current.manifest = None;
+        current.complete = false;
+        current.needs_rebuild = true;
+        true
+    }
+
     /// A package still being built is cancelled and its builder removes the directory once ffmpeg has exited.
     pub fn drop_vod(&self, id: &str, reason: &str) {
         if let Some(pkg) = self.vod_sessions.get(id) {
@@ -410,7 +512,7 @@ impl MediaPackager {
         }
         if let Some((_, pkg)) = self.vod_sessions.remove(id) {
             let _ = pkg.cancel.send(true);
-            if (pkg.complete || pkg.failed) && pkg.dir.starts_with(&self.vod_root) {
+            if (pkg.complete || pkg.failed || pkg.needs_rebuild) && pkg.dir.starts_with(&self.vod_root) {
                 crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(id), reason, &pkg.dir, true); });
             }
         }
@@ -545,12 +647,12 @@ impl MediaPackager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn ensure_vod(
+    pub async fn ensure_vod<G: Send>(
         &self, record_id: &str, imdb_id: &str, info_hash: &str, file_index: i32,
-        source_path: &Path, urgent: bool, episode_title_verified: bool,
+        source_path: &Path, urgent: bool, episode_title_verified: bool, exclusive: impl FnOnce() -> Option<G> + Send,
     ) -> Result<()> {
         if let Some(s) = self.vod_sessions.get(record_id) {
-            if s.info_hash == info_hash && s.file_index == file_index && !s.failed {
+            if s.info_hash == info_hash && s.file_index == file_index && !s.failed && !s.needs_rebuild {
                 return if s.complete { Ok(()) } else { Err(anyhow!("packaging already in progress")) };
             }
         }
@@ -558,46 +660,61 @@ impl MediaPackager {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.vod_sessions.insert(record_id.into(), VodPackage {
             id: record_id.into(), dir: dir.clone(), info_hash: info_hash.into(), file_index,
-            bytes: 0, complete: false, failed: false, episode_title_verified, cancel: cancel_tx,
+            manifest: None, needs_rebuild: false, bytes: 0, complete: false, failed: false, episode_title_verified, cancel: cancel_tx,
         });
         let permit = tokio::select! {
             p = self.vod_sem.acquire() => p.map_err(|_| anyhow!("packager semaphore closed")),
             _ = cancelled(&mut cancel_rx) => Err(anyhow!("packaging cancelled")),
         };
+        let owns_output = AtomicBool::new(false);
         let result = match permit {
-            Ok(_permit) => self.build_vod_inner(record_id, imdb_id, info_hash, file_index, source_path, &dir, urgent, episode_title_verified, &mut cancel_rx).await,
+            Ok(_permit) => self.build_vod_inner(record_id, imdb_id, info_hash, file_index, source_path, &dir, urgent, episode_title_verified, &mut cancel_rx, &owns_output, exclusive).await,
             Err(e) => Err(e),
         };
         match result {
-            Ok(()) => match self.vod_sessions.get_mut(record_id) {
-                Some(mut s) => { s.bytes = crate::db::blocking(|| package_size(&dir)); s.complete = true; Ok(()) }
-                None => {
-                    crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(record_id), "VOD packaging cancelled", &dir, true); });
-                    Err(anyhow!("packaging cancelled"))
+            Ok(manifest) => {
+                let bytes = crate::db::blocking(|| package_size(&dir));
+                match self.vod_sessions.get_mut(record_id) {
+                    Some(mut s) => { s.bytes = bytes; s.manifest = Some(Arc::new(manifest)); s.complete = true; Ok(()) }
+                    None => Err(anyhow!("packaging cancelled")),
                 }
             },
             Err(e) => {
-                warn!("VOD HLS packaging failed for {record_id}: {e}");
-                crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(record_id), "VOD packaging failed", &dir, true); });
-                if let Some(mut s) = self.vod_sessions.get_mut(record_id) { s.failed = true; }
+                let busy = e.is::<VodPlaybackBusy>();
+                if !busy { warn!("VOD HLS packaging failed for {record_id}: {e}"); }
+                // A failed probe or deferred rebuild has not taken ownership of
+                // the canonical output; in particular it may still be leased.
+                if owns_output.load(AtomicOrdering::Relaxed) {
+                    crate::db::blocking(|| { let _ = cache_audit::remove(&self.config, Some(record_id), "VOD packaging failed", &dir, true); });
+                }
+                if let Some(mut s) = self.vod_sessions.get_mut(record_id) {
+                    s.needs_rebuild = busy;
+                    s.failed = !busy;
+                }
                 Err(e)
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn build_vod_inner(
+    async fn build_vod_inner<G: Send>(
         &self, record_id: &str, imdb_id: &str, info_hash: &str, file_index: i32,
         source_path: &Path, dir: &Path, urgent: bool, episode_title_verified: bool,
-        cancel: &mut watch::Receiver<bool>,
-    ) -> Result<()> {
+        cancel: &mut watch::Receiver<bool>, owns_output: &AtomicBool, exclusive: impl FnOnce() -> Option<G> + Send,
+    ) -> Result<VodManifest> {
         let started = Instant::now();
         let source_str = source_path.to_string_lossy().into_owned();
         let probe = tokio::select! {
             p = probe_input(&source_str, false) => p?,
             _ = cancelled(cancel) => return Err(anyhow!("packaging cancelled")),
         };
-        crate::db::blocking(|| -> Result<()> { cache_audit::remove(&self.config, Some(record_id), "rebuilding VOD package", dir, true)?; std::fs::create_dir_all(dir)?; Ok(()) })?;
+        crate::db::blocking(|| -> Result<()> {
+            let _exclusive = exclusive().ok_or(VodPlaybackBusy)?;
+            cache_audit::remove(&self.config, Some(record_id), "rebuilding VOD package", dir, true)?;
+            std::fs::create_dir_all(dir)?;
+            owns_output.store(true, AtomicOrdering::Relaxed);
+            Ok(())
+        })?;
 
         let renditions = (probe.audio_tracks.len() > 1 || !probe.subtitle_tracks.is_empty()).then(|| {
             (0..probe.audio_tracks.len()).map(|i| format!("a{i}")).chain((0..probe.subtitle_tracks.len()).map(|i| format!("s{i}"))).collect::<Vec<_>>()
@@ -626,7 +743,7 @@ impl MediaPackager {
             return Err(anyhow!("HLS packaging failed: {}", if last_err.is_empty() { "ffmpeg error" } else { last_err.as_str() }));
         }
         let policy = &self.config.policy;
-        crate::db::blocking(|| -> Result<()> {
+        let manifest = crate::db::blocking(|| -> Result<VodManifest> {
             let v_playlist = dir.join(if renditions.is_some() { "v/index.m3u8" } else { "index.m3u8" });
             let v_text = std::fs::read_to_string(&v_playlist)?;
             if !v_text.contains("#EXT-X-ENDLIST") || !v_text.contains("#EXTINF:") { return Err(anyhow!("incomplete HLS playlist produced")); }
@@ -638,6 +755,7 @@ impl MediaPackager {
                 let master = build_master_playlist(&probe.audio_tracks, &probe.subtitle_tracks, bw, policy.required_audio.get(imdb_id).map(String::as_str), policy.tv_always_hls, false, hls_output_resolution(&probe));
                 std::fs::write(dir.join("index.m3u8"), master)?;
             }
+            let manifest = VodManifest::load(dir)?;
             let meta = VodSessionMeta {
                 id: record_id.into(), info_hash: info_hash.into(), file_index, started_at: crate::db::now_ms(),
                 renditions: renditions.clone(), audio_default: policy.required_audio.get(imdb_id).cloned(),
@@ -646,11 +764,11 @@ impl MediaPackager {
             let tmp = dir.join("session.json.tmp");
             std::fs::write(&tmp, serde_json::to_string(&meta)?)?;
             std::fs::rename(&tmp, dir.join("session.json"))?;
-            Ok(())
+            Ok(manifest)
         })?;
         info!("VOD HLS ready for {record_id} ({}, {} audio, {} subs) in {:.1}s",
             if probe.video_copy_compatible() { "copy" } else { "x264" }, probe.audio_tracks.len(), probe.subtitle_tracks.len(), started.elapsed().as_secs_f64());
-        Ok(())
+        Ok(manifest)
     }
 }
 

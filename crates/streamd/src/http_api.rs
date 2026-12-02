@@ -375,26 +375,38 @@ async fn serve_vod(
 ) -> Response {
     let Some(owner) = unb64_url(&b64) else { return StatusCode::NOT_FOUND.into_response(); };
     if rest.contains("..") { return StatusCode::BAD_REQUEST.into_response(); }
+    let Some(reader) = ReaderGuard::acquire(ctx.coord.clone(), owner.clone()) else { return retry_503("1"); };
     if let Some((mt, mid)) = owner.split_once(':') { ctx.coord.heartbeat(mt, mid); }
-    let Some(file) = ctx.coord.media.vod_file(&owner, &rest) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Some((file, manifest)) = ctx.coord.media.vod_file(&owner, &rest) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Ok(meta) = tokio::fs::metadata(&file).await else {
+        ctx.coord.reconcile_vod_asset(&owner, &manifest);
+        return retry_503("2");
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        ctx.coord.reconcile_vod_asset(&owner, &manifest);
+        return retry_503("2");
+    }
     // Segment names repeat when a package is rebuilt, so they are revalidated (ETag) rather than marked immutable.
-    if !(rest.ends_with(".m3u8") || rest.ends_with(".vtt")) {
-        if let Ok(meta) = tokio::fs::metadata(&file).await {
-            let etag = segment_etag(&meta);
-            let cache = ("cache-control", "private, no-cache");
-            if headers.get("if-none-match").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
-                return Response::builder().status(StatusCode::NOT_MODIFIED).header(cache.0, cache.1).header("etag", etag)
-                    .header("access-control-allow-origin", "*").body(Body::empty()).unwrap();
-            }
-            let mut resp = serve_static_range(method, &headers, &file, hls_mime(&rest), false).await;
-            if resp.status().is_success() {
-                resp.headers_mut().insert(cache.0, axum::http::HeaderValue::from_static(cache.1));
-                if let Ok(v) = axum::http::HeaderValue::from_str(&etag) { resp.headers_mut().insert("etag", v); }
-            }
-            return hold_response(resp, ReaderGuard::new(ctx.coord.clone(), owner));
+    let segment = !(rest.ends_with(".m3u8") || rest.ends_with(".vtt"));
+    let etag = segment.then(|| segment_etag(&meta));
+    if let Some(etag) = &etag {
+        if headers.get("if-none-match").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
+            return Response::builder().status(StatusCode::NOT_MODIFIED).header("cache-control", "private, no-cache")
+                .header("etag", etag).header("access-control-allow-origin", "*").body(Body::empty()).unwrap();
         }
     }
-    hold_response(serve_static_range(method, &headers, &file, hls_mime(&rest), true).await, ReaderGuard::new(ctx.coord.clone(), owner))
+    let mut resp = serve_static_range(method, &headers, &file, hls_mime(&rest), !segment).await;
+    if resp.status() == StatusCode::NOT_FOUND {
+        ctx.coord.reconcile_vod_asset(&owner, &manifest);
+        return retry_503("2");
+    }
+    if resp.status().is_success() {
+        if let Some(etag) = etag {
+            resp.headers_mut().insert("cache-control", axum::http::HeaderValue::from_static("private, no-cache"));
+            if let Ok(v) = axum::http::HeaderValue::from_str(&etag) { resp.headers_mut().insert("etag", v); }
+        }
+    }
+    hold_response(resp, reader)
 }
 
 fn segment_etag(meta: &std::fs::Metadata) -> String {
@@ -408,11 +420,11 @@ async fn serve_live(
 ) -> Response {
     let Some(owner) = unb64_url(&b64) else { return StatusCode::NOT_FOUND.into_response(); };
     if rest.contains("..") { return StatusCode::BAD_REQUEST.into_response(); }
+    let Some(reader) = ReaderGuard::acquire(ctx.coord.clone(), owner.clone()) else { return retry_503("1"); };
     if let Some((mt, mid)) = owner.split_once(':') { ctx.coord.heartbeat(mt, mid); }
     let Some(session) = ctx.coord.media.live_sessions.get(&owner).map(|s| s.clone()) else {
         return if rest == "index.m3u8" { serve_vod(State(ctx), method, headers, AxumPath((b64, rest))).await } else { StatusCode::GONE.into_response() };
     };
-    let reader = ReaderGuard::new(ctx.coord.clone(), owner.clone());
     if rest.ends_with(".m3u8") {
         let body = match blocking(|| session.is_ready().then(|| session.render_playlist(&rest))) {
             None => return retry_503("2"),
@@ -422,7 +434,7 @@ async fn serve_live(
         let b = Response::builder().status(StatusCode::OK)
             .header("content-type", "application/vnd.apple.mpegurl").header("cache-control", "no-store")
             .header("access-control-allow-origin", "*").header("content-length", body.len());
-        return b.body(if method == Method::HEAD { Body::empty() } else { Body::from(body) }).unwrap();
+        return hold_response(b.body(if method == Method::HEAD { Body::empty() } else { Body::from(body) }).unwrap(), reader);
     }
     let Some(file) = ctx.coord.media.live_file(&owner, &rest) else { return StatusCode::NOT_FOUND.into_response(); };
     hold_response(serve_static_range(method, &headers, &file, hls_mime(&rest), true).await, reader)
@@ -434,6 +446,7 @@ async fn serve_internal_source(
 ) -> Response {
     if ctx.away || !peer.ip().is_loopback() { return StatusCode::NOT_FOUND.into_response(); }
     let Some(owner) = unb64_url(&b64) else { return StatusCode::NOT_FOUND.into_response(); };
+    let Some(reader) = ReaderGuard::acquire(ctx.coord.clone(), owner.clone()) else { return retry_503("1"); };
     let Some(rec) = ctx.coord.items.get(&owner).map(|r| r.clone()) else { return StatusCode::NOT_FOUND.into_response(); };
     let Some(src) = rec.source_path.clone() else { return StatusCode::NOT_FOUND.into_response(); };
     let total = rec.total_bytes.max(0) as u64;
@@ -467,7 +480,7 @@ async fn serve_internal_source(
             }
         }
     };
-    b.body(Body::from_stream(stream)).unwrap()
+    hold_response(b.body(Body::from_stream(stream)).unwrap(), reader)
 }
 
 /// Compatibility shim for `/play/{b64}`: redirects to ready VOD/live HLS or serves completed file.
@@ -478,11 +491,13 @@ async fn play_title(
     let Some((mtype, id)) = key.split_once(':').filter(|(t, i)| matches!(*t, "movie" | "series") && ID_RE.is_match(i)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut rec = ctx.coord.get_record(mtype, id);
-    if rec.as_ref().is_none_or(|r| r.state == "error") {
-        rec = ctx.coord.ensure(mtype, id, "play", ctx.away, None).await;
+    if ctx.coord.get_record(mtype, id).is_none_or(|r| r.state == "error") {
+        ctx.coord.ensure(mtype, id, "play", ctx.away, None).await;
     }
-    let Some(rec) = rec.filter(|r| r.state != "error") else {
+    let Some(reader) = ReaderGuard::acquire(ctx.coord.clone(), key.clone()) else { return retry_503("1"); };
+    // Re-read after acquiring the lease: eviction may have won before it.
+    let Some(rec) = ctx.coord.get_record(mtype, id).filter(|r| r.state != "error") else {
+        drop(reader);
         return match compatible_direct(&ctx, mtype, id, false, None).await {
             Some(p) => redirect_no_store(format!("{}/{p}", ctx.base_url)),
             None => retry_503("5"),
@@ -500,7 +515,6 @@ async fn play_title(
     }
     if rec.state == "complete" {
         if let Some(p) = rec.mp4_path.as_deref().or(rec.source_path.as_deref()).map(PathBuf::from).filter(|p| p.is_file()) {
-            let reader = ReaderGuard::new(ctx.coord.clone(), rec.id);
             return hold_response(serve_static_range(method, &headers, &p, mime_for_path(&p), false).await, reader);
         }
     }
@@ -557,9 +571,13 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-struct ReaderGuard { coord: Coordinator, key: String }
+struct ReaderGuard { coord: Coordinator, key: String, _lease: tokio::sync::OwnedRwLockReadGuard<()> }
 impl ReaderGuard {
-    fn new(coord: Coordinator, key: String) -> Self { coord.adjust_reader(&key, 1); Self { coord, key } }
+    fn acquire(coord: Coordinator, key: String) -> Option<Self> {
+        let lease = coord.try_playback_lease(&key)?;
+        coord.adjust_reader(&key, 1);
+        Some(Self { coord, key, _lease: lease })
+    }
 }
 impl Drop for ReaderGuard {
     fn drop(&mut self) { self.coord.adjust_reader(&self.key, -1); }

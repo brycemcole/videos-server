@@ -52,7 +52,12 @@ impl Coordinator {
     }
 
     pub fn owns_path(&self, path: &Path) -> bool {
-        path.starts_with(&self.config.cache_dir)
+        let Ok(relative) = path.strip_prefix(&self.config.cache_dir) else { return false; };
+        if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            return false;
+        }
+        self.config.cache_dir.canonicalize().ok().zip(path.canonicalize().ok())
+            .is_some_and(|(root, actual)| actual != root && actual.starts_with(root))
     }
 
     pub fn is_local(&self, rec: &MediaRecord) -> bool {
@@ -64,10 +69,9 @@ impl Coordinator {
     }
 
     pub fn is_unavailable(&self, rec: &MediaRecord) -> bool {
-        self.config.fallback_cache_dir.is_some()
-            && rec.state == "complete"
+        rec.state == "complete"
             && !self.media.is_vod_ready(&rec.id, &rec.info_hash, rec.file_index)
-            && ![&rec.source_path, &rec.mp4_path].into_iter().flatten().any(|p| Path::new(p).exists())
+            && ![&rec.source_path, &rec.mp4_path].into_iter().flatten().any(|p| crate::media::intact_media_file(Path::new(p)))
     }
 
     pub fn primary_for(&self, info_hash: &str, fallback: i32) -> i32 {
@@ -83,8 +87,10 @@ impl Coordinator {
     }
 
     pub async fn reattach(&self, key: &str, playing: bool) {
+        let Some(_playback) = self.try_playback_lease(key) else { return; };
         let Some(rec) = self.items.get(key).map(|r| r.clone()) else { return };
         if !incomplete(&rec.state) || rec.source_dropped || rec.info_hash.is_empty() { return; }
+        let Some(_selection) = self.try_torrent_selection(&rec.info_hash) else { return; };
         let detached = match self.torrent.get_status(&rec.info_hash, false).await {
             Ok(_) => false,
             Err(e) if e.to_string().contains("download not found") => true,
